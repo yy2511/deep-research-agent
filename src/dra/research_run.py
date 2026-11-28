@@ -50,16 +50,18 @@ def prepare_simple_run(store, query, config, *, requirements=None, brief=None, f
 
 
 def execute_simple(store, run_id, query, config, cancel_event, user_input, *,
-                   requirements=None, brief_context=None, initial_route=None, full_llm_io=False):
+                   requirements=None, brief_context=None, initial_route=None, full_llm_io=False,
+                   guard_delivery=None):
     previous_run_id = events.get_run_id()
     events.set_run_id(run_id)
     token = llm.set_trace_full_io(full_llm_io)
     try:
+        delivery_options = {"guard_delivery": guard_delivery} if guard_delivery is not None else {}
         with llm.execution_scope(cancel_event=cancel_event):
             return research.run_minimal_research(
                 query, requirements, config=config, brief_context=brief_context,
                 initial_route=initial_route, run_id=run_id, checkpoint_dir=store._dir(run_id),
-                user_input=user_input,
+                user_input=user_input, **delivery_options,
             )
     finally:
         llm.reset_trace_full_io(token)
@@ -71,9 +73,12 @@ def publish_simple_start(config, publish):
              "phase": "starting", "allowed": simple_allowed_budget(config)}, durable=True)
 
 
-def save_simple_delivery(store, run_id, config, result, publish):
+def save_simple_delivery(store, run_id, config, result, publish, *, guard_delivery=None):
     payload = result.model_dump(mode="json")
-    store.save_simple_result(run_id, payload)
+    if guard_delivery is None:
+        store.save_simple_result(run_id, payload)
+    else:
+        guard_delivery(lambda: store.save_simple_result(run_id, payload))
     status = simple_status(payload)
     publish(
         {

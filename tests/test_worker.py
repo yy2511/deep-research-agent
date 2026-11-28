@@ -1,5 +1,6 @@
 """阶段 3-2：离线研究、跨进程控制与 PostgreSQL 通知。"""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import timedelta
 import json
 import os
@@ -14,12 +15,14 @@ import pytest
 
 from dra import llm, research
 from dra.api.services import auth, run_messages, task_queue
-from dra.api.services.errors import Conflict
+from dra.api.services.errors import Conflict, Unavailable
 from dra.db_tables import RunAttempt, utcnow
 from dra.runstore import RunStore
 from dra.simple_research import SimpleConfig
 from dra.worker.research_input import WorkerResearchInput
-from dra.worker.service import Worker, WorkerSettings
+from dra.worker.event_writer import EventWriter
+from dra.worker.lease import LeaseLost, WorkerLease
+from dra.worker.service import ActiveRun, Worker, WorkerSettings
 from test_budget_wrapup import _turn
 
 
@@ -51,13 +54,24 @@ def member(database):
     return auth.create_user(database, "worker@example.com", "correct horse battery", role="admin")
 
 
-def test_worker_consumes_input_before_finishing_real_engine(database, member, tmp_path, monkeypatch):
+def test_worker_consumes_input_before_finishing_despite_cursor_disconnect(database, member, tmp_path, monkeypatch):
     store = RunStore(tmp_path / "runs")
     legacy = _enqueue(database, member, "web-reservation", snapshot=False)
     task = _enqueue(database, member, "worker-run")
     model_entered, release = threading.Event(), threading.Event()
+    cursor_interrupted = threading.Event()
     calls = []
     engine = research.run_minimal_research
+
+    original_flush = EventWriter._flush_locked
+
+    def flush(writer):
+        if "input:accepted:1" in writer._event_ids and not cursor_interrupted.is_set():
+            cursor_interrupted.set()
+            raise Unavailable("模拟事件落盘后游标提交短断")
+        return original_flush(writer)
+
+    monkeypatch.setattr(EventWriter, "_flush_locked", flush)
 
     def model(messages, **_):
         calls.append(messages)
@@ -84,6 +98,7 @@ def test_worker_consumes_input_before_finishing_real_engine(database, member, tm
             assert accepted == run_messages.accept(database, task.run_id, "user-1", "只查齿科")
             with pytest.raises(Conflict, match="正文不同"):
                 run_messages.accept(database, task.run_id, "user-1", "只查牙科")
+            assert cursor_interrupted.wait(5)
             release.set()
             _wait(lambda: _attempt(database, task).status == "succeeded")
         finally:
@@ -110,11 +125,145 @@ def test_worker_consumes_input_before_finishing_real_engine(database, member, tm
 def test_seal_first_rejects_new_message(database, member):
     task = _enqueue(database, member, "seal-first")
     claimed = task_queue.claim_next_task(database, "worker")
-    inbox = WorkerResearchInput(database, claimed, lambda *_a, **_k: None)
+    inbox = WorkerResearchInput(WorkerLease(database, claimed), lambda *_a, **_k: None)
     assert inbox.seal(0)
     with pytest.raises(Conflict, match="收尾"):
         run_messages.accept(database, task.run_id, "late", "已经封口")
     assert _attempt(database, task).input_revision == 0
+
+
+def test_begin_request_recovers_assigned_message_if_commit_reply_is_lost(database, member, monkeypatch):
+    task = _enqueue(database, member, "commit-reply-lost")
+    claimed = task_queue.claim_next_task(database, "worker")
+    run_messages.accept(database, task.run_id, "user-1", "提交响应丢失后仍须投递")
+    events = []
+    inbox = WorkerResearchInput(WorkerLease(database, claimed), lambda event, **_: events.append(event))
+    original_session = database.session
+    lost_reply = False
+
+    @contextmanager
+    def disconnect_once():
+        nonlocal lost_reply
+        with original_session() as session:
+            yield session
+        if not lost_reply:
+            lost_reply = True
+            raise Unavailable("模拟事务提交成功但响应丢失")
+
+    monkeypatch.setattr(database, "session", disconnect_once)
+    messages, revision = inbox.begin_request("call-1")
+    assert lost_reply and revision == 1
+    assert [(row["text"], row["call_id"]) for row in messages] == [("提交响应丢失后仍须投递", "call-1")]
+    assert [evt["kind"] for evt in events] == ["accepted", "included"]
+
+
+def test_partial_input_event_write_keeps_cursor_on_last_complete_record(database, member, tmp_path, monkeypatch):
+    task = _enqueue(database, member, "input-disk-error")
+    claimed = task_queue.claim_next_task(database, "worker")
+    store = RunStore(tmp_path / "runs")
+    store.create_run("部分写入测试", None, {}, run_id=task.run_id)
+    lease = WorkerLease(database, claimed)
+    writer = EventWriter(lease, store)
+    inbox = WorkerResearchInput(lease, writer.publish)
+    inbox.announce()
+    run_messages.accept(database, task.run_id, "user-1", "待落盘")
+
+    def fail_mid_write(run_id, _event):
+        with (store._dir(run_id) / "events.jsonl").open("a") as stream:
+            stream.write('{"seq":')
+        raise OSError("模拟磁盘写失败")
+
+    monkeypatch.setattr(store, "append_event", fail_mid_write)
+    with pytest.raises(llm.LLMPersistenceError, match="保存失败"):
+        inbox.sync(1)
+    with pytest.raises(llm.LLMPersistenceError, match="保存失败"):
+        inbox.begin_request("call-1")
+    assert not lease.abandoned.is_set()
+    assert _attempt(database, task).last_event_seq == writer.seq == 0
+
+
+def test_control_discards_lease_lost_during_inbox_sync(database, member, tmp_path, monkeypatch):
+    store = RunStore(tmp_path / "runs")
+    task = _enqueue(database, member, "lost-between-control-and-sync")
+    worker = Worker(database, store, WorkerSettings())
+    claimed = task_queue.claim_next_task(database, worker.id)
+    run = ActiveRun(database, store, claimed)
+    store.create_run("失联测试", None, {}, run_id=task.run_id)
+    run.prepared.set()
+    worker._active[task.run_id] = run
+    run_messages.accept(database, task.run_id, "user-1", "未读消息")
+    original_read = task_queue.read_worker_control
+
+    def reap_after_read(*args):
+        result = original_read(*args)
+        assert result.alive
+        assert task_queue.reap_interrupted(database, now=utcnow() + timedelta(minutes=2)) == [task.run_id]
+        return result
+
+    monkeypatch.setattr(task_queue, "read_worker_control", reap_after_read)
+    worker._read_controls()
+    assert run.lease.abandoned.is_set() and run.lease.cancel.is_set()
+    assert not (store._dir(task.run_id) / "events.jsonl").exists()
+    with pytest.raises(LeaseLost):
+        run.lease.persist(lambda: pytest.fail("旧 Worker 仍在写交付"))
+
+
+def test_reaper_fences_delivery_and_end_even_before_local_control_sync(database, member, tmp_path):
+    store = RunStore(tmp_path / "runs")
+    task = _enqueue(database, member, "lost-before-finish")
+    worker = Worker(database, store, WorkerSettings())
+    claimed = task_queue.claim_next_task(database, worker.id)
+    run = ActiveRun(database, store, claimed)
+    store.create_run("末帧测试", None, {}, run_id=task.run_id)
+    run.inbox.close("finished")
+    run.prepared.set()
+    assert task_queue.reap_interrupted(database, now=utcnow() + timedelta(minutes=2)) == [task.run_id]
+    assert not run.lease.abandoned.is_set()
+    worker._settle(run, "done", None)
+    assert _attempt(database, task).status == "interrupted"
+    assert [json.loads(line)["type"] for line in store.read_events_text(task.run_id).splitlines()] == ["research_input"]
+
+
+@pytest.mark.parametrize("boundary", ["before_request", "during_finish"])
+def test_engine_observes_cancel_at_inbox_boundary_without_worker_poll(
+        database, member, tmp_path, monkeypatch, boundary):
+    store = RunStore(tmp_path / "runs")
+    task = _enqueue(database, member, "cancel-at-model-boundary")
+    worker = Worker(database, store, WorkerSettings())
+    claimed = task_queue.claim_next_task(database, worker.id)
+    run = ActiveRun(database, store, claimed)
+    engine = research.run_minimal_research
+    calls = []
+
+    def model(*_a, **_k):
+        calls.append(True)
+        assert task_queue.cancel_task(database, task.run_id).status == "cancelling"
+        return _turn(("finish_research", {"draft": "已取消"}))
+
+    if boundary == "before_request":
+        begin = run.inbox.begin_request
+
+        def cancel_then_begin(*args, **kwargs):
+            assert task_queue.cancel_task(database, task.run_id).status == "cancelling"
+            return begin(*args, **kwargs)
+
+        monkeypatch.setattr(run.inbox, "begin_request", cancel_then_begin)
+    monkeypatch.setattr(research, "run_minimal_research", lambda *a, **k: engine(*a, **k, model_call=model))
+    worker._execute_claimed(run)
+    assert len(calls) == (1 if boundary == "during_finish" else 0)
+    assert _attempt(database, task).status == "cancelled"
+    assert "有新的用户消息到达" not in store.read_events_text(task.run_id)
+
+
+def test_missing_control_record_and_legacy_message_limit(database, member):
+    missing = task_queue.read_worker_control(database, "missing", "worker")
+    assert not missing.alive
+    task = _enqueue(database, member, "message-limit")
+    task_queue.claim_next_task(database, "worker")
+    for index in range(10):
+        run_messages.accept(database, task.run_id, f"message-{index}", "字" * 6000)
+    with pytest.raises(Conflict, match="60000"):
+        run_messages.accept(database, task.run_id, "too-much", "字")
 
 
 def test_cancel_waits_for_research_exit_and_drain_leaves_queue(database, member, tmp_path, monkeypatch):
@@ -193,12 +342,18 @@ from pathlib import Path
 import runpy
 import threading
 from dra import research
+from dra import execution_pool
 from dra.db import Database
 Database.from_env = classmethod(lambda cls: cls.from_url(os.environ["DRA_TEST_WORKER_DATABASE"], allow_sqlite=True))
 def block(*args, checkpoint_dir, **kwargs):
     (Path(checkpoint_dir) / "stub-started").touch()
     threading.Event().wait()
 research.run_minimal_research = block
+def cleanup(root, *, wait_for_active):
+    assert not wait_for_active
+    (root / "cleanup-started").touch()
+    threading.Event().wait()
+execution_pool.shutdown_pools = cleanup
 runpy.run_module("dra.worker", run_name="__main__")
 """
     with subprocess.Popen([sys.executable, "-c", script], env=env) as child:
@@ -206,6 +361,7 @@ runpy.run_module("dra.worker", run_name="__main__")
             _wait(lambda: (root / "runs" / task.run_id / "stub-started").is_file(), timeout=20)
             child.send_signal(signal.SIGTERM)
             assert child.wait(timeout=10) == 0
+            assert (root / "runs" / "cleanup-started").is_file()
         finally:
             if child.poll() is None:
                 child.kill()
@@ -223,8 +379,6 @@ runpy.run_module("dra.worker", run_name="__main__")
 
 @pytest.mark.postgres
 def test_postgres_commits_control_and_event_notifications(database, member, tmp_path):
-    from dra.worker.event_writer import EventWriter
-
     args, kwargs = database.engine.dialect.create_connect_args(database.engine.url)
     with psycopg.connect(*args, **kwargs, autocommit=True) as listener:
         listener.execute("LISTEN dra_tasks")
@@ -242,7 +396,7 @@ def test_postgres_commits_control_and_event_notifications(database, member, tmp_
 
         store = RunStore(tmp_path / "runs")
         store.create_run("进度", None, {}, run_id=task.run_id)
-        writer = EventWriter(database, store, claimed)
+        writer = EventWriter(WorkerLease(database, claimed), store)
         writer.publish({"type": "research_status"})
         assert _attempt(database, task).last_event_seq == -1
         writer.flush()

@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import time
 from types import SimpleNamespace
 
@@ -78,6 +80,35 @@ def test_lease_helper_failure_is_not_success(tmp_path):
     one=fake_session(tmp_path,'r1')
     one._exec=lambda *args,**kwargs:{'ok':True,'stdout':'{"ok":false,"error_code":"path_denied"}'}
     with pytest.raises(ExecutionError,match='lease_failed'): one._renew_lease(600)
+
+
+def test_shutdown_can_clean_idle_and_unlocked_sessions_while_one_is_stuck(tmp_path):
+    pool = pool_type()(tmp_path, ExecutionConfig(enabled=True), start_checker=False)
+    blocked = fake_session(tmp_path, "blocked")
+    running = fake_session(tmp_path, "running")
+    idle = fake_session(tmp_path, "idle")
+    removed = []
+    for session in (blocked, running, idle):
+        session.pool = pool
+        session.container.remove = lambda *, run_id=session.run_id, **_: removed.append(run_id)
+        pool.acquire(session)
+    pool.park(idle)
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        with blocked.lock:
+            entered.set()
+            assert release.wait(5)
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        holding = threads.submit(hold)
+        try:
+            assert entered.wait(2)
+            threads.submit(pool.shutdown, wait_for_active=False).result(timeout=2)
+            assert set(removed) == {"idle", "running"}
+        finally:
+            release.set()
+        holding.result()
 
 
 @pytest.mark.parametrize('first,second', [('bridge', 'none'), ('none', 'bridge')])

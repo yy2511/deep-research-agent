@@ -248,7 +248,7 @@ LIMIT 1;
 - **优雅停机（`SIGTERM` / `SIGINT`）**：
   1. 收到停机信号后，Worker 立即将自身标记为 `draining`，不再从数据库领取任何新 `queued` 任务；
   2. 若当前没有在跑任务，立即退出；若有在跑任务，在配置的优雅等待期（`DRA_WORKER_SHUTDOWN_GRACE_S`，生产 Compose 默认设为 `120s`，也可按需调整）内继续维持心跳，等在跑任务自然完成交稿后退出；
-  3. 若到达优雅等待上限仍未结束，置位 `cancel_event`、停止心跳并退出，未完成的尝试按中断流程收敛为 `interrupted`。
+  3. 若到达优雅等待上限仍未结束，置位 `cancel_event` 并停止心跳。最多再用 3 秒清理本进程的沙箱池和数据库连接，跳过研究线程仍持锁的会话，然后退出。未完成的尝试由心跳巡检收敛为 `interrupted`。
 
 ---
 
@@ -301,7 +301,7 @@ LIMIT 1;
 **编排调整（第 5 步实施）**：
 - `deploy/compose.production.yaml` 使用同一个不可变镜像 `ghcr.io/yy2511/deep-research-agent:sha-<40位SHA>` 定义两个服务：
   - `web`：对外绑定 `127.0.0.1:8765:8765`，不跑研究线程；
-  - `worker`：`command: ["python", "-m", "dra.worker"]`，**不发布任何端口**，挂载同一 `/data` 与数据库网络，`DRA_WORKER_CONCURRENCY=2`、`stop_grace_period: 120s`。
+  - `worker`：`command: ["python", "-m", "dra.worker"]`，**不发布任何端口**，挂载同一 `/data` 与数据库网络，`DRA_WORKER_CONCURRENCY=2`。配置 `stop_grace_period` 时覆盖 Worker 排空时间和额外的 3 秒清理时间。
 - 多加 1 个 `worker` 容器预计增加约 100～150 MiB 常驻内存，在 838 MiB 可用内存范围内安全可承载。
 - `deploy/container_release.py` 更新 `verify`、`activate`、`status`、`rollback`：同时检查 `web` 健康与 `worker` 运行状态（`running`、restart count 未增长、OOM false）。
 
@@ -371,7 +371,7 @@ LIMIT 1;
 | 事项 | 何时定 | 当前倾向 |
 | --- | --- | --- |
 | 高频事件合并刷新 `last_event_seq` 的窗口大小 | 步骤 3 实现时实测 | 50～100 ms（控制事件 `0 ms` 立即刷新） |
-| 生产环境 Worker 优雅停机等待秒数 `stop_grace_period` | 步骤 5 部署配置时 | 120 秒（兼顾发版速度与常规收尾；超时走 `interrupted` + 免费重试兜底） |
+| 生产环境 Worker 优雅停机等待秒数 `stop_grace_period` | 步骤 5 部署配置时 | 以 120 秒排空为基准，另计最长 3 秒清理时间 |
 | 管理员运营面板是否展示当前排队数 / 中断数 | 阶段 5 可观测性 | 阶段 3 先在 `/healthz` 提供基础队列计数，面板指标留待阶段 5 统一设计 |
 
 ## 实施记录
@@ -388,4 +388,5 @@ LIMIT 1;
 
 - Worker 只领取带 `config_snapshot` 的排队任务。快照用 `resolved_config`、`requirements`、`brief`、`followup_context` 和 `full_llm_io` 恢复执行。Web 现役占位无执行快照，仍由原来的进程内执行路径处理。
 - 取消与插话由 `dra_tasks` 通知 Worker，并以数据库读取兜底。Worker 追加事件后推进 `last_event_seq`，普通事件约每 100 ms 合并刷新，控制事件立即刷新，末帧序号和终态一并提交。
-- Worker 的 SIGTERM/SIGINT 排空默认等待 120 秒，期间维持心跳。到期退出后，由心跳巡检记录中断。3-3 在同一 PR 切换 API 和 SSE 读取路径，避免网页研究切换后丢失实时进度。
+- 数据库短断后补推已落盘的游标，并按同一模型请求编号恢复已分配的消息。报告、交付结果及末帧持有有效的尝试行锁时才写入。
+- Worker 的 SIGTERM/SIGINT 排空默认等待 120 秒，期间维持心跳。到期后留出最多 3 秒清理资源，未完成的任务由心跳巡检记录中断。3-3 在同一 PR 切换 API 和 SSE 读取路径，避免网页研究切换后丢失实时进度。

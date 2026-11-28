@@ -113,15 +113,22 @@ class ExecutionPool:
             try: self.reap()
             except Exception: logger.exception('会话闲置容器回收失败，稍后重试')
 
-    def shutdown(self):
+    def shutdown(self, *, wait_for_active=True):
         self.stop.set()
         with self.lock:
             if self.closed: return
             self.closed=True
             sessions=list(self.active.values())
         for session in sessions:
-            try: session.close()
-            except Exception: logger.exception('关闭活跃执行容器失败')
+            if not wait_for_active and not session.lock.acquire(blocking=False):
+                continue
+            try:
+                session.close()
+            except Exception:
+                logger.exception('关闭活跃执行容器失败')
+            finally:
+                if not wait_for_active:
+                    session.lock.release()
         with self.lock:
             for key in list(self.warm):
                 try: self._destroy(key)
@@ -143,12 +150,16 @@ def get_pool(run_root, config):
         return pool
 
 
-def shutdown_pools(run_root=None):
+def shutdown_pools(run_root=None, *, wait_for_active=True):
     with _LOCK:
         selected=[(key,pool) for key,pool in _POOLS.items()
                   if run_root is None or key[0]==str(Path(run_root).resolve())]
         for key,_ in selected: _POOLS.pop(key)
-    for _,pool in selected: pool.shutdown()
+    for _,pool in selected:
+        if wait_for_active:
+            pool.shutdown()
+        else:
+            pool.shutdown(wait_for_active=False)
 
 
 atexit.register(shutdown_pools)

@@ -568,8 +568,7 @@ def complete_attempt(
     delivery_status: str | None = None,
     error: str | None = None,
     worker_id: str | None = None,
-    last_event_seq: int | None = None,
-    persist_result: Callable[[], None] | None = None,
+    persist_result: Callable[[], int] | None = None,
     now: datetime | None = None,
 ) -> str:
     """Worker 在研究线程退出后提交终态。
@@ -615,10 +614,8 @@ def complete_attempt(
             task.status = outcome
             task.updated_at = ts
         if persist_result is not None:
-            persist_result()
-        if last_event_seq is not None:
-            attempt.last_event_seq = last_event_seq
-            notify(session, "dra_events", f"{run_id}:{last_event_seq}")
+            attempt.last_event_seq = persist_result()
+            notify(session, "dra_events", f"{run_id}:{attempt.last_event_seq}")
         return outcome
 
 
@@ -683,9 +680,11 @@ def heartbeat(
 
 
 def read_worker_control(db: Database, run_id: str, worker_id: str) -> HeartbeatResult:
-    """通知或轮询读取消与插话，不续租。"""
+    """通知或轮询读取取消与插话，不续租。"""
     with database_errors(), db.session() as session:
         attempt = session.scalar(select(RunAttempt).where(RunAttempt.run_id == run_id))
+        if attempt is None:
+            return HeartbeatResult(run_id, "failed", "closed", 0, False)
         return HeartbeatResult(
             run_id, attempt.status, attempt.input_state, attempt.input_revision,
             attempt.worker_id == worker_id and attempt.status in ("running", "cancelling"),

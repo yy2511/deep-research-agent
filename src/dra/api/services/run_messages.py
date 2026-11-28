@@ -3,7 +3,7 @@ from sqlalchemy import func, select
 
 from dra.api.services import quotas
 from dra.api.services.db_errors import database_errors
-from dra.api.services.errors import Conflict, InvalidRequest, NotFound
+from dra.api.services.errors import Conflict, NotFound
 from dra.db_tables import RunAttempt, RunMessage
 from dra.queue_notifications import notify
 from dra.research_input import MAX_INPUT_CHARS, validate_message
@@ -20,11 +20,11 @@ def message_payload(row: RunMessage) -> dict:
 
 
 def accept(db, run_id: str, message_id: str, text: str) -> dict:
-    """提交成功表示写入收件箱，投递状态随 Worker 的模型请求更新。"""
+    """外层业务入口须先校验运行归属。提交成功表示写入收件箱，投递状态随后更新。"""
     try:
         validate_message(message_id, text)
     except ValueError as exc:
-        raise InvalidRequest(str(exc)) from exc
+        raise Conflict(str(exc)) from exc
 
     with database_errors(), db.session() as session:
         quotas.begin_write(session)
@@ -47,7 +47,7 @@ def accept(db, run_id: str, message_id: str, text: str) -> dict:
             RunMessage.attempt_id == attempt.id,
         )) or 0
         if used + len(text) > MAX_INPUT_CHARS:
-            raise InvalidRequest("本次研究的补充消息已达 60000 字符上限")
+            raise Conflict("本次研究的补充消息已达 60000 字符上限")
 
         attempt.input_revision += 1
         row = RunMessage(attempt_id=attempt.id, message_id=message_id, revision=attempt.input_revision,
