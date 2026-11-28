@@ -443,7 +443,7 @@ def test_interrupted_detection_sse_synthesis_and_retry_quota_chain(stage3_env, m
 
 
 @pytest.mark.postgres
-def test_postgres_event_hub_wakes_sse_stream_immediately_without_polling(stage3_env):
+def test_postgres_event_hub_wakes_sse_stream_immediately_without_polling(stage3_env, monkeypatch):
     """PostgreSQL 下将轮询兜底调大到 30 秒，验证真实 LISTEN/NOTIFY 在百毫秒内推送增量事件。"""
     from dra.worker.event_writer import EventWriter
     from dra.worker.lease import WorkerLease
@@ -453,6 +453,7 @@ def test_postgres_event_hub_wakes_sse_stream_immediately_without_polling(stage3_
 
     with client:
         assert hub.listening
+        monkeypatch.setattr(hub, "poll_interval", lambda: 30.0)
         enq = client.post("/api/research", json={"query": "PG 通知实时推送", "mode": "simple"}).json()
         run_id = enq["run_id"]
         claimed = task_queue.claim_next_task(db, "pg-worker", require_snapshot=True)
@@ -460,6 +461,11 @@ def test_postgres_event_hub_wakes_sse_stream_immediately_without_polling(stage3_
 
         lease = WorkerLease(db, claimed)
         writer = EventWriter(lease, store)
+
+        def persist_done() -> int:
+            writer.end(None)
+            store.finalize(run_id, "done", {})
+            return writer.seq
 
         def push_events():
             time.sleep(0.1)
@@ -472,7 +478,7 @@ def test_postgres_event_hub_wakes_sse_stream_immediately_without_polling(stage3_
                 outcome="succeeded",
                 delivery_status="done",
                 worker_id="pg-worker",
-                persist_result=lambda: (writer.end(None) or store.finalize(run_id, "done", {}) or writer.seq),
+                persist_result=persist_done,
             )
 
         started = time.monotonic()
@@ -482,5 +488,5 @@ def test_postgres_event_hub_wakes_sse_stream_immediately_without_polling(stage3_
                 frames = _parse_sse(resp.iter_lines())
             pusher.result(timeout=5)
         elapsed = time.monotonic() - started
-        assert elapsed < 1.8, f"应当由 PG LISTEN/NOTIFY 毫秒级唤醒而非等待 2s 轮询（实际耗时 {elapsed:.2f}s）"
+        assert elapsed < 3.0, f"应当由 PG LISTEN/NOTIFY 毫秒级唤醒而非等待 30s 轮询（实际耗时 {elapsed:.2f}s）"
         assert [f[1]["type"] for f in frames] == ["research_status", "end"]

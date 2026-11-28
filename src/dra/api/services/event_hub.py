@@ -103,13 +103,15 @@ class EventHub:
         self._is_pg = db.engine.dialect.name == "postgresql"
         if not self._is_pg:
             return
+        first_attempt = threading.Event()
         self._thread = threading.Thread(
             target=self._listen_loop,
-            args=(db,),
+            args=(db, first_attempt),
             name="dra-api-event-listen",
             daemon=True,
         )
         self._thread.start()
+        first_attempt.wait(timeout=2.0)
 
     def stop(self) -> None:
         self._stopped.set()
@@ -157,7 +159,7 @@ class EventHub:
             except RuntimeError:
                 pass
 
-    def _listen_loop(self, db: Database) -> None:
+    def _listen_loop(self, db: Database, first_attempt: threading.Event | None = None) -> None:
         args, kwargs = db.engine.dialect.create_connect_args(db.engine.url)
         kwargs.setdefault("connect_timeout", 2)
         while not self._stopped.is_set():
@@ -165,6 +167,8 @@ class EventHub:
                 with psycopg.connect(*args, **kwargs, autocommit=True) as conn:
                     conn.execute("LISTEN dra_events")
                     self._connected.set()
+                    if first_attempt is not None:
+                        first_attempt.set()
                     # 连接建立或重连成功后全量唤醒一次，补齐断连窗口内推进过的游标。
                     self.wake_all()
                     while not self._stopped.is_set():
@@ -178,6 +182,8 @@ class EventHub:
                                 break
             except psycopg.Error:
                 self._connected.clear()
+                if first_attempt is not None:
+                    first_attempt.set()
                 if not self._stopped.is_set():
                     log.warning("EventHub 监听连接中断，暂用轮询兜底并尝试重连")
                     self._stopped.wait(0.5)
