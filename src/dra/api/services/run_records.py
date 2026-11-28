@@ -122,13 +122,12 @@ def release(db: Database, run_id: str) -> None:
     """撤销占位：删执行记录、请求；对话里没有别的请求时连对话一起删。"""
     with database_errors(), db.session() as session:
         quotas.begin_write(session)
-        attempt = session.scalars(select(RunAttempt).where(RunAttempt.run_id == run_id).with_for_update()).first()
+        task, attempt = task_queue.lock_task_attempt(session, run_id)
         if attempt is None:
             return
         ledger = session.get(QuotaReservation, f"run:{run_id}")
         if ledger is not None and ledger.state == "started":
             return  # 已开始的研究不能通过启动补偿删除归属或退款。
-        task = session.get(ResearchTask, attempt.task_id)
         quotas.refund_in_session(session, f"run:{run_id}")
         session.delete(attempt)
         session.flush()

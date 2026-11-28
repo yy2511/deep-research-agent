@@ -173,7 +173,7 @@ FOR UPDATE OF rt SKIP LOCKED
 LIMIT 1;
 ```
 
-- **访客槽位保护**：当全站正在运行的访客任务已达 `trial.max_concurrent_guest_runs`（如线上设为 `1`，而 Worker 总并发为 `2`）时，排队中的其他访客任务保持 `queued` 等待，Worker 会自动跳过它们优先执行管理员或普通用户的任务，既让访客能排队，又保留阶段 2“不让访客占满全部执行槽位”的保护。
+- **访客槽位保护**：PostgreSQL 发现待领任务后，按“治理行 → 任务行 → 尝试行”的顺序取锁，和追问、重试使用同一锁序。全站运行中的访客数达到 `trial.max_concurrent_guest_runs` 时，其他访客任务保持 `queued`，空闲槽位继续领取管理员和普通用户的排队任务。
 - **SQLite 测试兼容**：SQLite 不支持 `SKIP LOCKED`，在 `quotas.begin_write`（`BEGIN IMMEDIATE`）串行写事务下执行同一筛选逻辑，语义等价。
 - **同一领取事务内**：将 `research_tasks.status` 与 `run_attempts.status` 改为 `'running'`，填 `worker_id`、`started_at = now`、`heartbeat_at = now`，并将对应 `QuotaReservation.state` 更新为 `'started'`（此后不再退回次数）。事务提交后，在事务外启动研究引擎。
 
@@ -240,11 +240,11 @@ LIMIT 1;
 - **超时回收巡检**：
   - Worker 主循环每 15 秒执行一次回收扫描，API 进程的 `/healthz` 或列表读取路径也可按节流间隔（如每 30 秒至多一次）触发同一幂等回收函数（保证即使所有 Worker 容器都挂死，用户打开页面也能在 60 秒后看到任务变为 `interrupted`，不会永久转圈）：
   - 查找 `status IN ('running', 'cancelling') AND heartbeat_at < now - 60s` 的尝试，锁行后更新 `run_attempts` 与 `research_tasks` 为 `status = 'interrupted'`、`input_state = 'closed'`、未投递消息标为 `undelivered`，同步更新 `meta.json`（若存在）并发出 `NOTIFY dra_events`。
-- **移除 Web 启动时的盲目 `mark_orphans()`**：API 容器启动时不再扫描 `runs/*/meta.json` 把所有 `running` 改成 `failed`（`app.py` `_lifespan`），避免重启 API 容器时误伤 Worker 正在跑的任务。
+- **Web 启动清理**：3-2 在运行元数据里记录 `worker_id`，Web 的 `mark_orphans()` 跳过这些运行。3-3 切换 API 后移除 Web 的进程内启动清理，由 Worker 心跳巡检识别中断。
 
 #### 4.3 Worker 进程入口与优雅停机
 
-- 新增启动入口 `python -m dra.worker`（`src/dra/worker/`）：启动时与 API 一样执行 `db.check_ready()`（数据库未配置或迁移不是最新时拒绝启动），并初始化执行沙箱池清理（原本挂在 `app.py` `_lifespan` 里的 `reap_orphans` / `shutdown_pools` 迁到实际运行研究的 Worker 生命周期中）。
+- 新增启动入口 `python -m dra.worker`（`src/dra/worker/`）：启动时执行 `db.check_ready()`（数据库未配置或迁移不是最新时拒绝启动）。研究执行按需创建本进程的沙箱池，正常退出时关闭。共享目录上的沙箱孤儿扫描随 Web 执行切换一并处理，避免多个进程各自扫描同一批容器。
 - **优雅停机（`SIGTERM` / `SIGINT`）**：
   1. 收到停机信号后，Worker 立即将自身标记为 `draining`，不再从数据库领取任何新 `queued` 任务；
   2. 若当前没有在跑任务，立即退出；若有在跑任务，在配置的优雅等待期（`DRA_WORKER_SHUTDOWN_GRACE_S`，生产 Compose 默认设为 `120s`，也可按需调整）内继续维持心跳，等在跑任务自然完成交稿后退出；
@@ -361,8 +361,8 @@ LIMIT 1;
 | 步骤 | 范围 | 主要内容 | 依赖 |
 | --- | --- | --- | --- |
 | **1. 任务表迁移与入队状态机（3-1）** | 后端 + 数据库 | 迁移 `0007`（扩充 `research_tasks`、`run_attempts`，新建 `run_messages`，存量回填）；提交幂等与追问并发去重（关闭 #40）；排队期取消退回次数与 `retry` 配额台账逻辑；单元测试（SQLite + PG） | 本设计合并 |
-| **2. Worker 进程、心跳与跨进程控制（3-2）** | 后端 | 新增 `src/dra/worker/`（`SKIP LOCKED` 抢单、访客槽位保护、独立心跳线程、超时 `interrupted` 巡检、优雅停机）；`WorkerResearchInput` 跨进程补充消息与取消联动；API 改为只入队不自跑研究，去掉 Web 启动 `mark_orphans` | 步骤 1 |
-| **3. 跨进程 SSE 进度流与续传（3-3）** | 后端 | `last_event_seq` 批次刷新 + PG `LISTEN/NOTIFY`（`EventHub`）+ SQLite/断线轮询兜底；`/api/research/{run_id}/stream` 支持 `after_seq`、`Last-Event-ID`、`queued` 等待与 `interrupted` 收束 | 步骤 2 |
+| **2. Worker 进程、心跳与跨进程控制（3-2）** | 后端 | 新增 `src/dra/worker/`（`SKIP LOCKED` 抢单、访客槽位保护、独立心跳线程、超时 `interrupted` 巡检、优雅停机），接入持久化补充消息、取消和事件游标 | 步骤 1 |
+| **3. API 切流与跨进程 SSE（3-3）** | 后端 | API 切换为入队并接通取消、补充消息与 `/retry`，移除 Web 进程内启动清理。同一 PR 接入 `EventHub`、SQLite/断线轮询和 SSE 的 `after_seq`、`Last-Event-ID`、`queued` 等待及 `interrupted` 收束 | 步骤 2 |
 | **4. 前端排队、中断与重新执行（3-4）** | 前端 | 提交与重试携带 `idempotency_key`；侧边栏与工作区展示“排队中 / 取消中 / 已中断”；排队取消与中断/失败“重新执行”按钮及次数提示；SSE 断线按 `seq` 自动续接 | 步骤 2、3 |
 | **5. 生产编排升级与上线（3-5）** | 部署 | `deploy/compose.production.yaml` 与 `container_release.py` 增加 `worker` 服务管理与健康检查；CI 镜像冒烟测试覆盖 API + Worker 协同；经用户逐项确认后切换线上服务器并实测负载内存 | 步骤 1–4 |
 
@@ -382,4 +382,10 @@ LIMIT 1;
 - 为避免同一用户在不同对话中使用相同字面值的追问 `request_id`（如 `req-1`）撞上 `(user_id, idempotency_key)` 唯一约束，`research_tasks.idempotency_key` 长度定为 `String(160)` 并按 `new:<key>` / `followup:<conversation_id>:<request_id>` 编码作用域。
 - `run_attempts` 补充可空列 `idempotency_key`（唯一约束 `(task_id, idempotency_key)`），用于保证 `retry_task` 在网络超时重发同一幂等键时返回已创建的新尝试，而不会误判为“该尝试已有新的重试记录”。
 - Worker 抢单在遇到队首为 `guest` 任务时，额外锁住 `platform_governance` 单例行核对活跃访客并发数，消除两个 PostgreSQL Worker 在 `READ COMMITTED` 下同时读到旧计数而超领访客槽位的竞争窗口；访客槽位已满时自动跳过访客任务优先领取非访客排队单。
-- `POST /api/research` 接入可选 `idempotency_key`，追问占位在 `Conversation` 行锁事务内原子完成幂等与最新轮次核验（关闭 #40）；Web 切换为纯异步入队留待步骤 3-2 与 `dra.worker` 同步接入。
+- `POST /api/research` 接入可选 `idempotency_key`，追问占位在 `Conversation` 行锁事务内原子完成幂等与最新轮次核验（关闭 #40）。
+
+### 第 2 步（3-2）：独立 Worker、心跳与跨进程控制（#86）
+
+- Worker 只领取带 `config_snapshot` 的排队任务。快照用 `resolved_config`、`requirements`、`brief`、`followup_context` 和 `full_llm_io` 恢复执行。Web 现役占位无执行快照，仍由原来的进程内执行路径处理。
+- 取消与插话由 `dra_tasks` 通知 Worker，并以数据库读取兜底。Worker 追加事件后推进 `last_event_seq`，普通事件约每 100 ms 合并刷新，控制事件立即刷新，末帧序号和终态一并提交。
+- Worker 的 SIGTERM/SIGINT 排空默认等待 120 秒，期间维持心跳。到期退出后，由心跳巡检记录中断。3-3 在同一 PR 切换 API 和 SSE 读取路径，避免网页研究切换后丢失实时进度。

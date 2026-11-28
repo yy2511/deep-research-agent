@@ -504,7 +504,8 @@ def test_retry_interrupted_first_is_free_even_at_quota_limit_second_is_charged(d
     task_queue.claim_next_task(database, "worker-2", now=t0 + timedelta(seconds=70))
     assert task_queue.reap_interrupted(database, timeout_s=60.0, now=t0 + timedelta(seconds=140)) == [rid2]
     with pytest.raises(trial.QuotaExceeded):
-        task_queue.retry_task(database, guest.id, rid2, "20261128-060003-00000003", idempotency_key="retry-k3")
+        task_queue.retry_task(database, guest.id, rid2, "20261128-060003-00000003",
+                              idempotency_key="retry-k3", now=t0 + timedelta(seconds=141))
 
 
 def test_retry_failed_charges_quota_and_respects_boundaries(database):

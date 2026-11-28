@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -19,6 +20,7 @@ from dra.api.services import trial as trial_service
 from dra.api.services.db_errors import database_errors
 from dra.api.services.errors import CapacityFull, Conflict, InvalidRequest, NotFound
 from dra.db import Database
+from dra.queue_notifications import notify
 from dra.db_tables import (
     ACTIVE_TASK_STATUSES,
     DELIVERY_STATUSES,
@@ -41,6 +43,7 @@ LEGACY_NOT_IMPORTED = (
     "请先执行 python -m dra.admin import-legacy --owner <管理员邮箱>"
 )
 GUEST_ACTIVE_LIMIT_MSG = "你已经有一个研究在排队或进行中，请等它结束后再问。"
+IN_PROCESS_WORKER = "in-process"
 
 
 def request_fingerprint(payload: dict) -> str:
@@ -227,6 +230,8 @@ def enqueue_new_task(
         )
         session.add(attempt)
         session.flush()
+        if config_snapshot is not None:
+            notify(session, "dra_tasks", "queued")
         return EnqueueResult(
             task_id=task.id,
             attempt_id=attempt.id,
@@ -353,6 +358,8 @@ def enqueue_followup_task(
         )
         session.add(attempt)
         session.flush()
+        if config_snapshot is not None:
+            notify(session, "dra_tasks", "queued")
         return FollowupEnqueueResult(
             task_id=task.id,
             attempt_id=attempt.id,
@@ -367,7 +374,7 @@ def enqueue_followup_task(
         )
 
 
-def _select_claimable_task(session, *, non_guest_only: bool = False) -> ResearchTask | None:
+def _select_claimable_task(session, *, require_snapshot: bool, non_guest_only: bool = False) -> ResearchTask | None:
     is_pg = session.get_bind().dialect.name == "postgresql"
     stmt = (
         select(ResearchTask)
@@ -376,6 +383,8 @@ def _select_claimable_task(session, *, non_guest_only: bool = False) -> Research
     )
     if non_guest_only:
         stmt = stmt.where(User.role != "guest")
+    if require_snapshot:
+        stmt = stmt.where(ResearchTask.config_snapshot.is_not(None))
     stmt = stmt.order_by(ResearchTask.created_at.asc(), ResearchTask.id.asc()).limit(1)
     if is_pg:
         stmt = stmt.with_for_update(of=ResearchTask, skip_locked=True)
@@ -387,13 +396,13 @@ def claim_next_task(
     worker_id: str,
     *,
     max_concurrent_guest_runs: int | None = None,
+    require_snapshot: bool = False,
     now: datetime | None = None,
 ) -> ClaimedTask | None:
     """由 Worker 原子抢单领取一条 queued 任务并置为 running。
 
-    PostgreSQL 使用 ``FOR UPDATE OF research_tasks SKIP LOCKED``；当候选为访客任务时，
-    锁住 ``platform_governance`` 单例行核对全站活跃访客并发上限，若访客并发已满则跳过访客队列，
-    优先领取管理员/普通用户的排队任务，消除队头阻塞与双 Worker 并发超领。
+    PostgreSQL 使用 ``FOR UPDATE OF research_tasks SKIP LOCKED``。有待领任务时先拿治理行锁，
+    与追问和重试保持相同锁序，再核对全站访客并发；槽位满时跳过访客任务。
     """
     if not worker_id or not worker_id.strip():
         raise InvalidRequest("worker_id 不能为空")
@@ -406,16 +415,21 @@ def claim_next_task(
 
     with database_errors(), db.session() as session:
         quotas.begin_write(session)
-        task = _select_claimable_task(session, non_guest_only=False)
+        if session.get_bind().dialect.name == "postgresql":
+            queued = select(ResearchTask.id).where(ResearchTask.status == "queued")
+            if require_snapshot:
+                queued = queued.where(ResearchTask.config_snapshot.is_not(None))
+            if session.scalar(queued.limit(1)) is None:
+                return None
+            session.scalar(
+                select(PlatformGovernance.id).where(PlatformGovernance.id == 1).with_for_update()
+            )
+        task = _select_claimable_task(session, require_snapshot=require_snapshot)
         if task is None:
             return None
 
         owner_role = session.scalar(select(User.role).where(User.id == task.user_id))
         if owner_role == "guest":
-            # 串行化访客并发槽位判定，防止两个 Worker 同一毫秒读到相同的旧计数后双双放行。
-            session.scalar(
-                select(PlatformGovernance.id).where(PlatformGovernance.id == 1).with_for_update()
-            )
             running_guests = session.scalar(
                 select(func.count())
                 .select_from(ResearchTask)
@@ -426,7 +440,7 @@ def claim_next_task(
                 )
             ) or 0
             if running_guests >= guest_cap:
-                task = _select_claimable_task(session, non_guest_only=True)
+                task = _select_claimable_task(session, require_snapshot=require_snapshot, non_guest_only=True)
                 if task is None:
                     return None
 
@@ -471,19 +485,14 @@ def claim_next_task(
         )
 
 
-def mark_running_in_process(db: Database, run_id: str, *, worker_id: str = "in-process", now: datetime | None = None) -> None:
+def mark_running_in_process(db: Database, run_id: str, *, worker_id: str = IN_PROCESS_WORKER, now: datetime | None = None) -> None:
     """步骤 3-1 过渡辅助：Web 进程内直接启动研究时，将数据库中的 queued 尝试推进为 running。"""
     ts = _now(now)
     with database_errors(), db.session() as session:
         quotas.begin_write(session)
-        attempt = session.scalars(
-            select(RunAttempt).where(RunAttempt.run_id == run_id).with_for_update()
-        ).first()
+        task, attempt = lock_task_attempt(session, run_id)
         if attempt is None or attempt.status != "queued":
             return
-        task = session.scalar(
-            select(ResearchTask).where(ResearchTask.id == attempt.task_id).with_for_update()
-        )
         attempt.status = "running"
         attempt.worker_id = worker_id
         attempt.started_at = ts
@@ -499,19 +508,28 @@ def mark_running_in_process(db: Database, run_id: str, *, worker_id: str = "in-p
         )
 
 
+def lock_task_attempt(session, run_id: str, *, skip_locked: bool = False):
+    """抢单、取消、回收与结算按同一顺序锁两张表。插话只锁尝试行。"""
+    task = session.scalar(
+        select(ResearchTask).join(RunAttempt, RunAttempt.task_id == ResearchTask.id)
+        .where(RunAttempt.run_id == run_id).with_for_update(of=ResearchTask, skip_locked=skip_locked)
+    )
+    if task is None:
+        return None, None
+    attempt = session.scalar(
+        select(RunAttempt).where(RunAttempt.run_id == run_id).with_for_update(skip_locked=skip_locked)
+    )
+    return task, attempt
+
+
 def cancel_task(db: Database, run_id: str, *, now: datetime | None = None) -> CancelResult:
     """请求取消：queued 直接变为 cancelled 并原路退回次数；running 变为 cancelling 等待引擎安全退出。"""
     ts = _now(now)
     with database_errors(), db.session() as session:
         quotas.begin_write(session)
-        attempt = session.scalars(
-            select(RunAttempt).where(RunAttempt.run_id == run_id).with_for_update()
-        ).first()
+        task, attempt = lock_task_attempt(session, run_id)
         if attempt is None:
             raise NotFound("run 不存在")
-        task = session.scalar(
-            select(ResearchTask).where(ResearchTask.id == attempt.task_id).with_for_update()
-        )
 
         if attempt.status == "queued":
             attempt.status = "cancelled"
@@ -523,6 +541,8 @@ def cancel_task(db: Database, run_id: str, *, now: datetime | None = None) -> Ca
                 task.cancel_requested_at = ts
                 task.updated_at = ts
             refunded = quotas.refund_in_session(session, f"run:{run_id}")
+            if task.config_snapshot is not None:
+                notify(session, "dra_events", f"{run_id}:{attempt.last_event_seq}")
             return CancelResult(run_id=run_id, status="cancelled", refunded=refunded)
 
         if attempt.status == "running":
@@ -533,6 +553,8 @@ def cancel_task(db: Database, run_id: str, *, now: datetime | None = None) -> Ca
                 task.status = "cancelling"
                 task.cancel_requested_at = ts
                 task.updated_at = ts
+            if attempt.worker_id != IN_PROCESS_WORKER:
+                notify(session, "dra_tasks", f"cancel:{run_id}")
             return CancelResult(run_id=run_id, status="cancelling", refunded=False)
 
         return CancelResult(run_id=run_id, status=attempt.status, refunded=False)
@@ -545,6 +567,9 @@ def complete_attempt(
     outcome: str,
     delivery_status: str | None = None,
     error: str | None = None,
+    worker_id: str | None = None,
+    last_event_seq: int | None = None,
+    persist_result: Callable[[], None] | None = None,
     now: datetime | None = None,
 ) -> str:
     """Worker 在研究线程退出后提交终态。
@@ -562,17 +587,16 @@ def complete_attempt(
 
     with database_errors(), db.session() as session:
         quotas.begin_write(session)
-        attempt = session.scalars(
-            select(RunAttempt).where(RunAttempt.run_id == run_id).with_for_update()
-        ).first()
+        task, attempt = lock_task_attempt(session, run_id)
         if attempt is None:
             raise NotFound("run 不存在")
         if attempt.status in TERMINAL_TASK_STATUSES:
             return attempt.status
 
-        task = session.scalar(
-            select(ResearchTask).where(ResearchTask.id == attempt.task_id).with_for_update()
-        )
+        if worker_id is not None and (
+            attempt.worker_id != worker_id or attempt.status not in ("running", "cancelling")
+        ):
+            return attempt.status
         attempt.status = outcome
         attempt.delivery_status = delivery_status
         attempt.finished_at = ts
@@ -590,6 +614,11 @@ def complete_attempt(
         if task is not None and task.current_run_id == run_id:
             task.status = outcome
             task.updated_at = ts
+        if persist_result is not None:
+            persist_result()
+        if last_event_seq is not None:
+            attempt.last_event_seq = last_event_seq
+            notify(session, "dra_events", f"{run_id}:{last_event_seq}")
         return outcome
 
 
@@ -653,11 +682,32 @@ def heartbeat(
         )
 
 
+def read_worker_control(db: Database, run_id: str, worker_id: str) -> HeartbeatResult:
+    """通知或轮询读取消与插话，不续租。"""
+    with database_errors(), db.session() as session:
+        attempt = session.scalar(select(RunAttempt).where(RunAttempt.run_id == run_id))
+        return HeartbeatResult(
+            run_id, attempt.status, attempt.input_state, attempt.input_revision,
+            attempt.worker_id == worker_id and attempt.status in ("running", "cancelling"),
+        )
+
+
+def lock_worker_attempt(session, task: ClaimedTask) -> RunAttempt | None:
+    """收件箱和运行目录初始化都只允许当前领单者更改活跃尝试。"""
+    return session.scalar(select(RunAttempt).where(
+        RunAttempt.id == task.attempt_id,
+        RunAttempt.worker_id == task.worker_id,
+        RunAttempt.status.in_(("running", "cancelling")),
+    ).with_for_update())
+
+
 def reap_interrupted(
     db: Database,
     *,
     timeout_s: float = 60.0,
     now: datetime | None = None,
+    worker_only: bool = False,
+    persist_result: Callable[[str], None] | None = None,
 ) -> list[str]:
     """扫描心跳超时未更新的 running / cancelling 尝试并原子收敛为 interrupted。"""
     if timeout_s <= 0:
@@ -670,7 +720,7 @@ def reap_interrupted(
         quotas.begin_write(session)
         is_pg = session.get_bind().dialect.name == "postgresql"
         stmt = (
-            select(RunAttempt)
+            select(RunAttempt.run_id)
             .where(
                 RunAttempt.status.in_(("running", "cancelling")),
                 RunAttempt.heartbeat_at.is_not(None),
@@ -678,13 +728,12 @@ def reap_interrupted(
             )
             .order_by(RunAttempt.id.asc())
         )
-        if is_pg:
-            stmt = stmt.with_for_update(skip_locked=True)
-        stale_attempts = list(session.scalars(stmt))
-        for attempt in stale_attempts:
-            task = session.scalar(
-                select(ResearchTask).where(ResearchTask.id == attempt.task_id).with_for_update()
-            )
+        if worker_only:
+            stmt = stmt.where(RunAttempt.worker_id != IN_PROCESS_WORKER)
+        for run_id in list(session.scalars(stmt)):
+            task, attempt = lock_task_attempt(session, run_id, skip_locked=is_pg)
+            if attempt is None or attempt.status not in ("running", "cancelling") or attempt.heartbeat_at >= cutoff:
+                continue
             attempt.status = "interrupted"
             attempt.finished_at = ts
             attempt.input_state = "closed"
@@ -695,6 +744,10 @@ def reap_interrupted(
                 task.status = "interrupted"
                 task.updated_at = ts
             reaped.append(attempt.run_id)
+            if persist_result is not None:
+                persist_result(run_id)
+            if attempt.worker_id != IN_PROCESS_WORKER:
+                notify(session, "dra_events", f"{run_id}:{attempt.last_event_seq}")
     return reaped
 
 
@@ -828,6 +881,7 @@ def retry_task(
         task.status = "queued"
         task.cancel_requested_at = None
         task.updated_at = ts
+        notify(session, "dra_tasks", "queued")
 
         return RetryResult(
             task_id=task.id,

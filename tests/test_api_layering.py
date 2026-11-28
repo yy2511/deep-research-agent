@@ -24,6 +24,7 @@ def test_services_load_without_fastapi_or_interface_layer(tmp_path):
     script = (
         "import importlib, json, sys\n"
         f"for name in {SERVICES!r}: importlib.import_module(name)\n"
+        "importlib.import_module('dra.worker.__main__')\n"
         "print(json.dumps(sorted(m for m in sys.modules if m == 'fastapi' or m.startswith('fastapi.')"
         f" or m.startswith('dra.api.routers') or m in {INTERFACE_MODULES!r})))\n"
     )
@@ -49,8 +50,8 @@ def test_research_engine_does_not_import_api_or_web():
     offenders = {}
     for path in SRC.rglob("*.py"):
         relative = path.relative_to(SRC)
-        # web.py、admin.py 是入口（Web 服务、管理命令），可以调用接口层和业务层。
-        if relative.parts[0] == "api" or relative in (Path("web.py"), Path("admin.py")):
+        # Worker 与 Web/管理入口一样位于引擎之外，可以调用业务层。
+        if relative.parts[0] in {"api", "worker"} or relative in (Path("web.py"), Path("admin.py")):
             continue
         bad = sorted(m for m in _imported_modules(path)
                      if m in ("dra.web", "dra.api") or m.startswith("dra.api."))
