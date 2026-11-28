@@ -10,6 +10,16 @@ from dra.events import EventType
 from dra.llm import LLMPersistenceError
 
 
+MAX_INPUT_CHARS = 60000
+
+
+def validate_message(message_id, text):
+    if not isinstance(message_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', message_id):
+        raise ValueError('消息 ID 格式不正确')
+    if not isinstance(text, str) or not text.strip() or len(text) > 6000:
+        raise ValueError('消息须为 1–6000 字符的非空文字')
+
+
 class ResearchInput:
     """先持久化再确认；接收与交稿封口在同一把锁内排序。
 
@@ -56,10 +66,7 @@ class ResearchInput:
     def accept(self, message_id, text):
         with self.lock:
             self.check()
-            if not isinstance(message_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', message_id):
-                raise ValueError('消息 ID 格式不正确')
-            if not isinstance(text, str) or not text.strip() or len(text) > 6000:
-                raise ValueError('消息须为 1–6000 字符的非空文字')
+            validate_message(message_id, text)
             for message in self.messages:
                 if message['message_id'] == message_id:
                     if message['text'] != text:
@@ -68,7 +75,7 @@ class ResearchInput:
             if self.state != 'open' or self.stopped():
                 raise ValueError('研究正在收尾或已结束，未接收新消息')
             # 有界保留原话，不用截断来伪装完整接收。
-            if sum(len(m['text']) for m in self.messages) + len(text) > 60000:
+            if sum(len(m['text']) for m in self.messages) + len(text) > MAX_INPUT_CHARS:
                 raise ValueError('本次研究的补充消息已达 60000 字符上限')
             message = {'message_id': message_id, 'text': text, 'revision': self.revision + 1,
                        'status': 'queued', 'at': time.time()}

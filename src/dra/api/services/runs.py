@@ -26,6 +26,8 @@ from dra.events import EventType
 from dra.library import LibraryError, get_library, library_at, user_library_root
 from dra.research_brief import ResearchBrief, render_brief_context
 from dra.research_input import ResearchInput, replay_input
+from dra.research_run import (execute_simple, prepare_simple_run, publish_simple_start,
+                              save_simple_delivery, simple_stats)
 from dra.db import Database
 from dra.runstore import IncompatibleEventSchemaError, RunStore, new_run_id
 from dra.site_filter import normalize_blocked_sites
@@ -172,46 +174,10 @@ class RunRegistry:
                 raise ActiveRunLimitError("现在使用的人较多，请稍后再试。")
             if config.source_mode != "web" or config.mcp_servers or config.execution.enabled or config.browser.enabled:
                 raise InvalidRequest("试用账号只能用网页搜索")
-        budget = {
-            "max_llm_calls": config.max_llm_calls,
-            "max_tool_calls": config.max_tool_calls,
-            "wall_timeout_s": config.wall_timeout_s,
-            "reserve_wrapup_calls": config.reserve_wrapup_calls if config.max_llm_calls is not None else 0,
-        }
-        identity = {"resolved_config": config.model_dump(mode="json"),
-                    "initial_requirements": [r.model_dump(mode="json") for r in requirements or []]}
-        if user_id is not None:
-            # 便于排查；归属以数据库为准（#30）。
-            identity["user_id"] = user_id
-        if followup_context is not None:
-            identity.update({k: followup_context[k] for k in ("conversation_id","parent_run_id","turn_index","request_id")})
-            identity.update(status="preparing", followup_request={"parent_run_id":followup_context["parent_run_id"],"text":query})
-        run_id = self.store.create_run(
-            query,
-            None,
-            {
-                "mode": "simple",
-                "subagent": f"{config.adapter.model}@{config.adapter.provider}",
-                "source_mode": config.source_mode,
-                "library_selection": config.library_selection,
-                "library_rerank": config.library_rerank,
-                "mcp_server_ids": [s.id for s in config.mcp_servers],
-                "blocked_sites": config.blocked_sites,
-                "budget": budget,
-                "full_llm_io": full_llm_io,
-                "research_brief": brief.model_dump(mode="json") if brief is not None else None,
-            }, identity=identity, run_id=run_id,
+        run_id = prepare_simple_run(
+            self.store, query, config, requirements=requirements, brief=brief,
+            full_llm_io=full_llm_io, followup_context=followup_context, run_id=run_id, user_id=user_id,
         )
-        if followup_context is not None:
-            from dra.durable import atomic_json
-            try:
-                atomic_json(self.store._dir(run_id) / "followup_context.json", followup_context)
-            except Exception:
-                self.store.finalize(run_id, "failed", None)
-                raise
-            meta = self.store.get_meta(run_id)
-            meta["status"] = "running"
-            self.store._write_meta(run_id, meta)
         h = RunHandle(run_id)
         h.cancel_event = threading.Event()
         h.user_id, h.guest = user_id, guest_limit is not None
@@ -333,101 +299,28 @@ class RunRegistry:
            停下，所以这里把它当"待收尾的线程"处理——先置取消 Event，再等它自己结束；
            即使本任务被取消（服务关停）也不释放名额，直到线程真实退出或如实记录中断。
         """
-        from dra import research as research_entry
-
         handle = self.runs[run_id]
         cancel_event = handle.cancel_event or threading.Event()
         handle.cancel_event = cancel_event
-        trace_token = llm.set_trace_full_io(full_llm_io)
-        events.set_run_id(run_id)
-        worker: "asyncio.Future | None" = None
+        worker: asyncio.Future | None = None
         status = "failed"
-
-        def _blocking():
-            # 线程上下文两件事都必须显式设置：
-            #  - run_id：``events.set_run_id`` 写在协程里不会自动进入工作线程。
-            #    注意两者的差别：``asyncio.to_thread`` 会复制 contextvars，
-            #    而这里的 ``loop.run_in_executor`` **不传播** contextvars，
-            #    所以必须在工作线程内部重新绑定，否则事件全部缺 run_id（多运行会串号）；
-            #  - cancel_event：新开 execution_scope 会把 cancel_event 重置为 None，
-            #    必须显式传入，内核的取消检查点才看得到。
-            events.set_run_id(run_id)
-            with llm.execution_scope(cancel_event=cancel_event):
-                return research_entry.run_minimal_research(
-                    query,
-                    requirements,
-                    config=config,
-                    brief_context=brief_context,
-                    initial_route=initial_route,
-                    run_id=run_id,
-                    checkpoint_dir=self.store._dir(run_id),
-                    user_input=handle.user_input,
-                )
+        publish = functools.partial(self.publish, run_id)
 
         handle.simple_status = "failed"
         try:
             if handle.user_input is not None:
                 handle.user_input.announce()
-            self.publish(
-                run_id,
-                {
-                    "type": EventType.RESEARCH_STATUS.value,
-                    "mode": "simple",
-                    "phase": "starting",
-                    "allowed": _simple_allowed_budget(config),
-                },
-                durable=True,
-            )
+            publish_simple_start(config, publish)
 
-            # contextvars 不会自动进入 executor 线程（``run_in_executor`` 不传播；
-            # 只有 ``asyncio.to_thread`` 会复制）。这里显式复制当前上下文——
-            # 必须在 ``set_trace_full_io`` 之后取，otherwise 调试档的完整 I/O 会丢。
-            worker_context = contextvars.copy_context()
-            worker = asyncio.get_running_loop().run_in_executor(
-                None, lambda: worker_context.run(_blocking)
+            execution = functools.partial(
+                execute_simple, self.store, run_id, query, config, cancel_event, handle.user_input,
+                requirements=requirements, brief_context=brief_context,
+                initial_route=initial_route, full_llm_io=full_llm_io,
             )
-
+            context = contextvars.copy_context()
+            worker = asyncio.get_running_loop().run_in_executor(None, context.run, execution)
             result = await asyncio.shield(worker)
-            payload = result.model_dump(mode="json")
-            self.store.save_simple_result(run_id, payload)
-            status = _simple_status(payload)
-            self.publish(
-                run_id,
-                {
-                    "type": EventType.RESEARCH_STATUS.value,
-                    "mode": "simple",
-                    "phase": "finished",
-                    "tool_calls": self.store.executed_tool_calls(run_id),
-                    "model_calls": len(payload.get("calls") or []),
-                    "sources": len([s for s in payload.get("sources") or []
-                                    if s.get("snapshot_kind") == "full"]),
-                    "cards": len(payload.get("cards") or []),
-                    "allowed": _simple_allowed_budget(config),
-                    "stop_reason": payload.get("stop_reason"),
-                    "delivery": payload.get("delivery_status"),
-                    "coverage": payload.get("research_coverage"),
-                    "coverage_reasons": payload.get("coverage_reasons"),
-                    "requirements": payload.get("requirements"),
-                    "effective_query": payload.get("effective_query"),
-                    "scope_history": payload.get("scope_history", []),
-                    "plan_sync_status": payload.get("plan_sync_status"),
-                    "gaps": payload.get("gaps"),
-                    "warnings": payload.get("warnings"),
-                    "artifacts": payload.get("artifacts", []),
-                    "artifact_errors": payload.get("artifact_errors", []),
-                    "execution_summary": payload.get("execution_summary", {}),
-                },
-                durable=True,
-            )
-            if status == "cancelled":
-                self.publish(run_id, {"type": EventType.CANCELLED.value})
-            md = payload.get("markdown") or ""
-            if md:
-                saved = self.store._dir(run_id) / "report.md"
-                self.publish(
-                    run_id,
-                    {"type": EventType.REPORT_MD.value, "markdown": md, "saved_path": str(saved)},
-                )
+            status = save_simple_delivery(self.store, run_id, config, result, publish)
         except asyncio.CancelledError:
             # 服务关停/上层取消：先让内核停下（置位共享 Event），**不在这里等线程**：
             # 本任务已被取消，再 await 会立刻抛。真正的收尾由 finally 登记到 worker
@@ -441,7 +334,6 @@ class RunRegistry:
             handle.simple_error = str(e)
             self.publish(run_id, {"type": EventType.ERROR.value, "message": str(e)})
         finally:
-            llm.reset_trace_full_io(trace_token)
             events.unsubscribe(sub_handle)
             handle.simple_status = status  # 终态先可见，回调读到的一定是算好的值
             if worker is None or worker.done():
@@ -463,7 +355,7 @@ class RunRegistry:
             except llm.LLMPersistenceError:
                 status = "failed"
         try:
-            self.store.finalize(run_id, status, _simple_stats(h.buffer))
+            self.store.finalize(run_id, status, simple_stats(h.buffer))
         except Exception:  # noqa: BLE001
             pass
         task_queue.complete_attempt_quietly(h.db, run_id, simple_status=status, error=h.simple_error)
@@ -486,54 +378,6 @@ class RunRegistry:
             self._finalize_simple(run_id, status)
 
         worker.add_done_callback(_on_worker_done)
-
-
-def _simple_status(payload: dict) -> str:
-    """simple 四状态 → 运行列表状态。
-
-    不能一律 ``done``：交付失败却是"完成"会让列表/刷新与四状态互相矛盾。
-    """
-    if payload.get("stop_reason") == "cancelled":
-        return "cancelled"
-    delivery = payload.get("delivery_status")
-    if delivery == "failed":
-        return "failed"
-    if delivery == "limited":
-        return "partial"
-    return "done"
-
-
-def _simple_allowed_budget(config) -> dict:
-    """展示给用户的真实上限（来自 simple 配置，不用旧 Worker/Writer 旋钮充数）。"""
-    return {
-        "max_llm_calls": config.max_llm_calls,
-        "max_tool_calls": config.max_tool_calls,
-        "wall_timeout_s": config.wall_timeout_s,
-        "reserve_wrapup_calls": config.reserve_wrapup_calls if config.max_llm_calls is not None else 0,
-    }
-
-
-def _simple_stats(buffer: list[dict]) -> dict:
-    """给运行列表用的最小统计：只数 simple 自己的事件，不冒充 Worker 指标。"""
-    from dra.llm_observation import aggregate_usage
-
-    tools = model_calls = sources = cards = 0
-    for evt in buffer:
-        if evt.get("type") != EventType.RESEARCH_STATUS.value:
-            continue
-        tools = evt.get("tool_calls", tools)
-        model_calls = evt.get("model_calls", model_calls)
-        sources = evt.get("sources", sources)
-        cards = evt.get("cards", cards)
-    return {
-        "mode": "simple",
-        "tool_calls": tools,
-        "model_calls": model_calls,
-        "sources": sources,
-        "cards": cards,
-        "workers": 0,
-        "cache": aggregate_usage(buffer),
-    }
 
 
 def _run_input_snapshot(run_id, store: RunStore, registry: "RunRegistry"):

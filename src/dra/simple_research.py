@@ -4773,6 +4773,10 @@ def run_lead_loop(
             record = budget.take(role, f"turn-{turns + 1}", store)
             context.model_call_id = record.call_id
             incoming = _receive_user_input(context, record.call_id)
+            if llm.cancellation_requested() or budget.expired():
+                stop_reason = "cancelled" if llm.cancellation_requested() else "deadline"
+                budget.settle(record, store, error=stop_reason, status="not_sent")
+                break
             for user_message in incoming:
                 recent_exchanges.append([user_message])
             base_messages[1] = {"role": "user", "content":
@@ -5203,6 +5207,9 @@ def run_lead_loop(
                     if plan_error:
                         candidate_gaps.append(plan_error)
                     if role == "lead" and context.user_input is not None and not context.user_input.seal(context.input_revision):
+                        if llm.cancellation_requested():
+                            stop_reason = "cancelled"
+                            break
                         reason = "有新的用户消息到达，先在下一轮读取并处理，再提交答案。"
                         tool_results.append({"role": "tool", "tool_call_id": call.id, "content": _ERR + reason})
                         _emit_tool(context, name, False, _ERR + reason, call, turn=turns, status="rejected")
@@ -5356,6 +5363,8 @@ def run_lead_loop(
                         f"  [lead] {name} {'✓' if ok else '✗'} | 卡片 "
                         f"{len(store.cards())} | 调用 {budget.calls_used}"
                     )
+            if stop_reason == "cancelled":
+                break
             # 同一批里交稿已被接受时，以交稿为准；被挡下的其余动作只留回执。
             if budget_stop and not finished:
                 stop_reason = budget_stop
@@ -5734,6 +5743,9 @@ def _wrapup_turn(
     record = budget.take(role, "wrapup", store)
     context.model_call_id = record.call_id
     incoming = _receive_user_input(context, record.call_id, close=True)
+    if llm.cancellation_requested() or budget.expired():
+        budget.settle(record, store, error="已取消或到时", status="not_sent")
+        return "", [], [], "已取消或到时：不再发起收尾调用"
     tail = []
     if role == "lead":
         absorbed = {mid for revision in context.scope_history for mid in revision.get("user_message_ids", [])}
@@ -6563,6 +6575,7 @@ def run_simple_research(
     session_id: str | None = None,
     verbose: bool = False,
     user_input=None,
+    guard_delivery=None,
 ) -> SimpleResult:
     """主入口：单 Lead 从已确认问题走到带引用答案，再过一道确定性引用门。
 
@@ -6745,11 +6758,19 @@ def run_simple_research(
         draft_sha256=_sha256(draft or ""),
     )
     if draft_rejected:
-        _atomic_write(store.dir / "draft-rejected.md", draft)
         result.diagnostic_path = str((store.dir / "draft-rejected.md").resolve())
     result.markdown = render_markdown(result)
-    _atomic_write(store.dir / "report.md", result.markdown)
-    store.finish(result.model_dump(mode="json"))
+
+    def persist_delivery():
+        if draft_rejected:
+            _atomic_write(store.dir / "draft-rejected.md", draft)
+        _atomic_write(store.dir / "report.md", result.markdown)
+        store.finish(result.model_dump(mode="json"))
+
+    if guard_delivery is None:
+        persist_delivery()
+    else:
+        guard_delivery(persist_delivery)
     return result
 
 

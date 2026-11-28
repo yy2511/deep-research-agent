@@ -336,7 +336,7 @@ class RunStore:
             and (meta := self.get_meta(directory.name)) is not None
         ]
         for meta in metas:
-            if meta["status"] in {"running", "preparing"}:
+            if meta["status"] in {"running", "preparing"} and not meta.get("worker_id"):
                 status = "failed"
                 note = "该运行不提供续跑，已提交原文与卡片保留"
                 meta.update(status=status, fail_reason="server restart", fail_note=note,

@@ -21,6 +21,7 @@ def run_minimal_research(
     search_fn=None,
     ref_resolver=None,
     user_input=None,
+    guard_delivery=None,
 ) -> simple_research.SimpleResult:
     """确认后的问题 → 自主取证与委派 → 带引用的交付。"""
     if not requirements:
@@ -40,4 +41,5 @@ def run_minimal_research(
         ref_resolver=ref_resolver,
         session_id=run_id,
         user_input=user_input,
+        guard_delivery=guard_delivery,
     )
