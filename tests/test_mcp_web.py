@@ -50,7 +50,7 @@ def test_http_research_mcp_highlight_followup_and_revocation(isolated_web, tmp_p
         bad = client.post('/api/research', json={'query': 'Orchid', 'mode': 'simple', 'mcp_server_ids': ['missing']})
         assert bad.status_code == 400
         response = client.post('/api/research', json={'query': 'Orchid', 'mode': 'simple', 'mcp_server_ids': ['notes']})
-        assert response.status_code == 200, response.text
+        assert response.status_code == 202, response.text
         run_id = response.json()['run_id']
         done = _wait_done(client, run_id)
         assert done['meta']['status'] == 'done', done
@@ -63,16 +63,11 @@ def test_http_research_mcp_highlight_followup_and_revocation(isolated_web, tmp_p
         raw = client.get(f'/api/runs/{run_id}/mcp-results/{receipt_id}')
         assert raw.status_code == 200 and raw.json()['result']['content'][0]['text'].startswith('# Orchid')
         assert client.get(f'/api/runs/{run_id}/mcp-results/unknown').status_code == 404
-        deadline = time.monotonic() + 3
-        while registry.runs[run_id].busy and time.monotonic() < deadline:
-            time.sleep(.01)
         following = client.post(f'/api/research/{run_id}/followup', json={'request_id': 'mcp-next', 'text': '重新确认保留期限'})
         assert following.status_code == 202, following.text
         second = following.json()['run_id']
         _wait_done(client, second)
         assert client.get(f'/api/runs/{second}/simple').json()['sources'][0]['mcp']['server_id'] == 'notes'
-        while registry.runs[second].busy and time.monotonic() < deadline:
-            time.sleep(.01)
         mcp_client.save_settings(mcp_client.MCPSettings(servers=[server.model_copy(update={'enabled': False})]))
         assert client.post(f'/api/research/{second}/followup', json={'request_id': 'revoked', 'text': '继续'}).status_code == 409
         assert client.get(f'/api/runs/{run_id}/simple').json() == result

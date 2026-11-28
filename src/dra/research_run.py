@@ -1,8 +1,87 @@
 """Web 与 Worker 共用研究执行、运行目录与交付事件。"""
 from __future__ import annotations
 
+from pydantic import BaseModel, Field
+
 from dra import events, llm, research
 from dra.events import EventType
+from dra.research_brief import ResearchBrief
+from dra.simple_research import Requirement, SimpleConfig
+
+
+class ExecutionSnapshot(BaseModel):
+    resolved_config: SimpleConfig
+    requirements: list[Requirement] = Field(default_factory=list)
+    brief: ResearchBrief | None = None
+    followup_context: dict | None = None
+    full_llm_io: bool = False
+
+
+def prepare_queued_run(
+    store,
+    query: str,
+    config: SimpleConfig,
+    *,
+    requirements=None,
+    brief: ResearchBrief | None = None,
+    full_llm_io: bool = False,
+    followup_context: dict | None = None,
+    run_id: str,
+    user_id: int | None = None,
+    conversation_id: str | None = None,
+    turn_index: int = 1,
+    attempt_no: int = 1,
+    retry_of_run_id: str | None = None,
+    started_at: float | None = None,
+) -> str:
+    """入队时初始化运行目录与 ``status='queued'`` 的 ``meta.json``，保证排队期列表/详情/追问技能可读。"""
+    from dra.durable import atomic_json
+
+    identity: dict = {
+        "status": "queued",
+        "resolved_config": config.model_dump(mode="json"),
+        "initial_requirements": [r.model_dump(mode="json") for r in requirements or []],
+        "conversation_id": conversation_id or run_id,
+        "turn_index": turn_index,
+        "attempt_no": attempt_no,
+        "retry_of_run_id": retry_of_run_id,
+    }
+    if started_at is not None:
+        identity["started_at"] = started_at
+    if user_id is not None:
+        identity["user_id"] = user_id
+    if followup_context is not None:
+        identity.update({
+            k: followup_context[k]
+            for k in ("conversation_id", "parent_run_id", "turn_index", "request_id")
+            if k in followup_context
+        })
+        identity["followup_request"] = {
+            "parent_run_id": followup_context["parent_run_id"],
+            "text": query,
+        }
+    config_summary = {
+        "mode": "simple",
+        "subagent": f"{config.adapter.model}@{config.adapter.provider}",
+        "source_mode": config.source_mode,
+        "library_selection": config.library_selection,
+        "library_rerank": config.library_rerank,
+        "mcp_server_ids": [s.id for s in config.mcp_servers],
+        "blocked_sites": config.blocked_sites,
+        "budget": simple_allowed_budget(config),
+        "full_llm_io": full_llm_io,
+        "research_brief": brief.model_dump(mode="json") if brief is not None else None,
+    }
+    store.create_run(query, None, config_summary, identity=identity, run_id=run_id)
+    try:
+        if config.skill_bundle:
+            atomic_json(store._dir(run_id) / "skills.json", config.skill_bundle)
+        if followup_context is not None:
+            atomic_json(store._dir(run_id) / "followup_context.json", followup_context)
+    except Exception:
+        store.finalize(run_id, "failed", None)
+        raise
+    return run_id
 
 
 def prepare_simple_run(store, query, config, *, requirements=None, brief=None, full_llm_io=False,

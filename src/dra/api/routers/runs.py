@@ -9,10 +9,10 @@ from urllib.parse import quote
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 
-from dra.api.common import _compact_event, _original_response, _require_valid_run_id
-from dra.api.deps import READABLE_RUN, RegistryDep, StoreDep, VisibleRunsDep
-from dra.api.services.runs import _run_input_snapshot
-from dra.runstore import IncompatibleEventSchemaError, RunStore, replay_compatibility
+from dra.api.common import _compact_event, _original_response, _require_valid_run_id, service_errors
+from dra.api.deps import READABLE_RUN, DatabaseDep, RegistryDep, StoreDep, VisibleRunsDep
+from dra.api.services import run_views
+from dra.runstore import IncompatibleEventSchemaError, RunStore
 
 router = APIRouter()
 # 带研究编号的查看接口：分组上统一检查“属于自己或属于示例”（#31、#47），示例不要求登录。
@@ -20,8 +20,9 @@ read_router = APIRouter(dependencies=READABLE_RUN)
 
 
 @router.get("/api/runs")
-def api_runs(visible: VisibleRunsDep, *, store: StoreDep) -> list[dict]:
-    return [meta for meta in store.list_runs() if visible(meta["run_id"])]
+def api_runs(visible: VisibleRunsDep, *, store: StoreDep, db: DatabaseDep = None) -> list[dict]:
+    with service_errors():
+        return run_views.list_runs_view(db, store, visible)
 
 
 @read_router.get("/api/runs/{run_id}/mcp-results/{receipt_id}")
@@ -68,23 +69,14 @@ def api_run_original(run_id: str, ref: str, *, store: StoreDep):
 
 
 @read_router.get("/api/runs/{run_id}")
-def api_run_detail(run_id: str, *, store: StoreDep, registry: RegistryDep) -> dict:
+def api_run_detail(run_id: str, *, store: StoreDep, registry: RegistryDep,
+                   db: DatabaseDep = None) -> dict:
     _require_valid_run_id(run_id)
-    meta = store.get_meta(run_id)
-    if meta is None:
+    with service_errors():
+        detail = run_views.run_detail_view(db, store, registry, run_id)
+    if detail is None:
         raise HTTPException(404, "run 不存在")
-    compatible, error = replay_compatibility(meta)
-    return {
-        "research_input": _run_input_snapshot(run_id, store, registry),
-        "meta": {
-            **meta,
-            "replay_compatible": compatible,
-            "replay_error": error,
-        },
-        "report_md": store.read_report(run_id),
-        # simple 运行的真实执行口径（与进度事件一致）；plan 运行不会执行过工具账本
-        "executed_tool_calls": store.executed_tool_calls(run_id),
-    }
+    return detail
 
 
 @read_router.get("/api/runs/{run_id}/artifacts")

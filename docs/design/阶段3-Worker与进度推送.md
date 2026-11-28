@@ -390,3 +390,10 @@ LIMIT 1;
 - 取消与插话由 `dra_tasks` 通知 Worker，并以数据库读取兜底。Worker 追加事件后推进 `last_event_seq`，普通事件约每 100 ms 合并刷新，控制事件立即刷新，末帧序号和终态一并提交。
 - 数据库短断后补推已落盘的游标，并按同一模型请求编号恢复已分配的消息。报告、交付结果及末帧持有有效的尝试行锁时才写入。
 - Worker 的 SIGTERM/SIGINT 排空默认等待 120 秒，期间维持心跳。到期后留出最多 3 秒清理资源，未完成的任务由心跳巡检记录中断。3-3 在同一 PR 切换 API 和 SSE 读取路径，避免网页研究切换后丢失实时进度。
+
+### 第 3 步（3-3）：API 入队切流、重新执行接口与跨进程 SSE（#88）
+
+- `POST /api/research`、`POST /api/research/{run_id}/followup` 与新增 `POST /api/research/{run_id}/retry` 统一改为在同一数据库事务内持久化 `ExecutionSnapshot` 与初始 `status="queued"` 的 `meta.json`（及 `skills.json`、`followup_context.json`），返回 HTTP `202`；Web 进程不再自行启动研究后台线程，移除单进程 `DRA_MAX_ACTIVE_RUNS` 429 拒单限制。
+- `POST /api/research/{run_id}/cancel` 与 `POST /api/research/{run_id}/messages` 接入数据库 `task_queue.cancel_task` 与 `run_messages.accept`；Web `_lifespan` 移除进程内 `mark_orphans` 与启动期沙箱孤儿扫描（迁至 `dra.worker.__main__`），`/healthz` 补充 `queued_runs` 并按 30 秒节流触发幂等 `reap_interrupted` 兜底。
+- 新增 `EventHub`（PostgreSQL 单条专用 `LISTEN dra_events` 连接扇出唤醒 + SQLite / 断线短轮询兜底），`GET /api/research/{run_id}/stream` 支持 `after_seq` 与 `Last-Event-ID`、每条落盘帧带 `id: <seq>`，覆盖 `queued` 等待态合成帧、跨 API 重启续接及 `interrupted` / 排队取消的合成收束帧。
+- `GET /api/runs`、`GET /api/conversations`、`GET /api/runs/{run_id}` 融合数据库权威状态、`attempt_no`、`retry_of_run_id`、`can_retry`、`free_retry_available` 与历史 `attempts` 列表，`research_input` 优先从 `run_messages` 投影。

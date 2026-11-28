@@ -11,7 +11,6 @@ import time
 from uuid import uuid4
 
 import psycopg
-from pydantic import BaseModel, Field
 
 from dra import events
 from dra.api.services import task_queue
@@ -20,6 +19,7 @@ from dra.events import EventType
 from dra.llm import LLMPersistenceError
 from dra.research_brief import ResearchBrief, render_brief_context
 from dra.research_run import (
+    ExecutionSnapshot,
     execute_simple,
     prepare_simple_run,
     publish_simple_start,
@@ -27,7 +27,6 @@ from dra.research_run import (
     simple_stats,
     simple_status,
 )
-from dra.simple_research import Requirement, SimpleConfig
 from dra.worker.event_writer import EventWriter
 from dra.worker.lease import LeaseLost, WorkerLease
 from dra.worker.research_input import WorkerResearchInput
@@ -37,14 +36,6 @@ log = logging.getLogger(__name__)
 _EVENT_FLUSH_INTERVAL = 0.1
 _POLL_INTERVAL = 0.5
 _REAP_INTERVAL = 15
-
-
-class ExecutionSnapshot(BaseModel):
-    resolved_config: SimpleConfig
-    requirements: list[Requirement] = Field(default_factory=list)
-    brief: ResearchBrief | None = None
-    followup_context: dict | None = None
-    full_llm_io: bool = False
 
 
 @dataclass(frozen=True)

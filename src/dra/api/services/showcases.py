@@ -24,7 +24,7 @@ from dra.db_tables import Conversation, ResearchTask, RunAttempt, Showcase, User
 from dra.runstore import RunStore
 
 TITLE_MAX = 200
-_UNFINISHED = {"running", "preparing"}
+_UNFINISHED = {"queued", "running", "cancelling", "preparing", "interrupted"}
 
 
 @dataclass
@@ -48,22 +48,31 @@ def _check(session, store: RunStore, conversation_id: str) -> ShowcaseReview:
     if owner.role not in {"admin", "owner"}:
         raise InvalidRequest("只能把管理员自己的对话设为示例")
     review = ShowcaseReview(conversation_id)
-    run_ids = conversation_run_ids(session, conversation_id)
-    if not run_ids:
+    rows = session.execute(
+        select(RunAttempt, ResearchTask)
+        .join(ResearchTask, ResearchTask.id == RunAttempt.task_id)
+        .where(ResearchTask.conversation_id == conversation_id)
+    ).all()
+    if not rows:
         raise InvalidRequest("对话里没有登记的研究")
-    for run_id in run_ids:
+    for attempt, task in rows:
+        if task.current_run_id != attempt.run_id:
+            continue
+        run_id = attempt.run_id
         meta = store.get_meta(run_id)
         if meta is None:
             # 占位了还没建目录（追问刚提交），或文件已删除。
             raise InvalidRequest(f"第 {run_id} 轮没有可读的运行记录（可能还在启动），不能设为示例")
-        if meta.get("status") in _UNFINISHED or meta.get("finished_at") is None:
+        from dra.api.services.run_views import _effective_status
+        eff_status, _ = _effective_status(attempt, task, meta)
+        if eff_status in _UNFINISHED or meta.get("finished_at") is None:
             raise InvalidRequest(f"研究 {run_id} 还没有结束，不能设为示例")
         scope = meta.get("config_summary") or {}
         if (scope.get("source_mode", "web") != "web" or (scope.get("library_selection") or {}).get("version_ids")
                 or scope.get("mcp_server_ids")):
             raise InvalidRequest(f"研究 {run_id} 用了私域资料库或外部资料服务，示例只能是纯网页研究")
         review.turns.append({"run_id": run_id, "query": meta.get("query") or "",
-                             "status": meta.get("status"), "turn_index": meta.get("turn_index", 1)})
+                             "status": eff_status, "turn_index": meta.get("turn_index", task.turn_index)})
         review.artifacts += [f"{run_id}/{record.get('filename') or record.get('artifact_id')}"
                              for record in _artifacts(store, run_id)]
         review.executions += _execution_count(store, run_id)

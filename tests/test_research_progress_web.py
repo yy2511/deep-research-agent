@@ -21,7 +21,7 @@ def test_plan_sync_reaches_terminal_event_and_history(isolated_web, monkeypatch,
     monkeypatch.setattr(research, "run_minimal_research", run)
     with TestClient(web.app) as client:
         response = client.post("/api/research", json={"query": "核对公开材料", "mode": "simple"})
-        assert response.status_code == 200
+        assert response.status_code == 202
         run_id = response.json()["run_id"]
         _wait_done(client, run_id)
         payload = client.get(f"/api/runs/{run_id}/simple").json()

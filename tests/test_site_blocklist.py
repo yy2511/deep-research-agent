@@ -100,13 +100,10 @@ def test_web_request_saves_blocklist_and_followup_inherits_it(isolated_web, monk
         assert bad.status_code == 400 and "不是有效" in bad.text
         response = client.post("/api/research", json={"query": "q", "mode": "simple",
                                                       "blocked_sites": ["https://www.Example.org/"]})
-        assert response.status_code == 200, response.text
+        assert response.status_code == 202, response.text
         run_id = response.json()["run_id"]
         done = _wait_done(client, run_id)
         assert done["meta"]["config_summary"]["blocked_sites"] == ["example.org"]
-        deadline = time.monotonic() + 3
-        while registry.runs[run_id].busy and time.monotonic() < deadline:
-            time.sleep(.01)
         following = client.post(f"/api/research/{run_id}/followup", json={"request_id": "n1", "text": "继续"})
         assert following.status_code == 202, following.text
         _wait_done(client, following.json()["run_id"])

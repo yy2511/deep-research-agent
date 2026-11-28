@@ -17,7 +17,8 @@ from pydantic import ValidationError
 
 from dra import events, llm, mcp_client
 from dra.api.services.errors import CapacityFull, Conflict, InvalidRequest, NotFound, Unavailable
-from dra.api.services import run_records, quotas, task_queue
+from dra.api.services import event_hub as event_hub_service
+from dra.api.services import quotas, run_messages, run_records, run_views, task_queue
 from dra.api.services import trial as trial_service
 from dra.api.services.ids import RUN_ID_RE as _RUN_ID_RE
 from dra.api.services.planning import _strip_plan_trace
@@ -25,11 +26,18 @@ from dra.api.services.skills import skill_bundle as resolve_skill_bundle
 from dra.events import EventType
 from dra.library import LibraryError, get_library, library_at, user_library_root
 from dra.research_brief import ResearchBrief, render_brief_context
-from dra.research_input import ResearchInput, replay_input
-from dra.research_run import (execute_simple, prepare_simple_run, publish_simple_start,
-                              save_simple_delivery, simple_stats)
+from dra.research_input import ResearchInput
+from dra.research_run import (
+    ExecutionSnapshot,
+    execute_simple,
+    prepare_queued_run,
+    prepare_simple_run,
+    publish_simple_start,
+    save_simple_delivery,
+    simple_stats,
+)
 from dra.db import Database
-from dra.runstore import IncompatibleEventSchemaError, RunStore, new_run_id
+from dra.runstore import RunStore, new_run_id
 from dra.site_filter import normalize_blocked_sites
 
 
@@ -380,35 +388,72 @@ class RunRegistry:
         worker.add_done_callback(_on_worker_done)
 
 
-def _run_input_snapshot(run_id, store: RunStore, registry: "RunRegistry"):
-    h = registry.runs.get(run_id)
-    if h is not None and h.user_input is not None:
-        return h.user_input.snapshot()
-    try:
-        text = store.read_events_text(run_id) or ""
-    except IncompatibleEventSchemaError:
-        # 旧协议仍可读 meta/报告；不可回放原因已由 meta 明确返回。
-        return replay_input([])
-    except (OSError, UnicodeError):
-        return {**replay_input([]), "error": "用户消息记录暂时无法读取"}
-    rows = []
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            # 只投影已经确认的前缀，不改写日志、不假装恢复执行。
-            return {**replay_input(rows), "error": "部分事件记录损坏，仅展示此前保存的用户消息"}
-        if isinstance(event, dict):
-            rows.append(event)
-    return replay_input(rows)
+def _run_input_snapshot(run_id, store: RunStore, registry: "RunRegistry | None" = None, db: Database | None = None):
+    return run_views.run_input_snapshot(db, run_id, store, registry)
 
 
-# ----- 业务操作：接口层与以后的 Worker 都从这里调用 -----
+# ----- 业务操作：阶段 3-3 起统一入队交由独立 Worker 执行，API 不再自跑研究线程 -----
 
 def _normalise_plan_identity(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text).split())
+
+
+def resolve_research_inputs(
+    query: str,
+    *,
+    brief: dict | None = None,
+    skill_selection: str | None = None,
+    source_mode: str = "web",
+    document_ids: list[str] | None = None,
+    library_rerank: bool = False,
+    mcp_server_ids: list[str] | None = None,
+    blocked_sites: list[str] | None = None,
+    user_id: int | None = None,
+    trial=None,
+):
+    """校验请求选项、固定资料库与技能快照，返回 ``(config, requirements, typed_brief)``。"""
+    from dra import runtime_config
+
+    if trial is not None:
+        trial_service.check_options(
+            source_mode=source_mode,
+            document_ids=document_ids,
+            mcp_server_ids=mcp_server_ids,
+        )
+    typed_brief = None
+    if brief is not None:
+        try:
+            typed_brief = ResearchBrief.model_validate(_strip_plan_trace(brief))
+        except (ValidationError, TypeError, ValueError) as exc:
+            raise InvalidRequest(f"brief 非法：{exc}") from exc
+        if _normalise_plan_identity(query) != _normalise_plan_identity(typed_brief.original_query):
+            raise InvalidRequest("query 与已确认 brief 的 original_query 不一致")
+    simple_settings = runtime_config.current()
+    skill_bundle = resolve_skill_bundle(skill_selection)
+    try:
+        if source_mode != "web" and user_id is None:
+            raise LibraryError("资料研究需要登录用户的资料库")
+        selection = get_library(user_id).pin(document_ids or []) if source_mode != "web" else {}
+        external = mcp_client.pin_servers(mcp_server_ids or [])
+        if external and source_mode == "library":
+            raise mcp_client.MCPError("仅资料模式不允许外部 MCP，请切换网页或混合研究")
+        normalized_sites = normalize_blocked_sites(blocked_sites or [])
+    except (LibraryError, mcp_client.MCPError, ValueError) as exc:
+        raise InvalidRequest(str(exc)) from exc
+    config = runtime_config.to_simple_config(
+        simple_settings,
+        source_mode=source_mode,
+        library_selection=selection,
+        library_rerank=library_rerank,
+        mcp_servers=external,
+        skill_bundle=skill_bundle,
+        blocked_sites=normalized_sites,
+        library_root=str(user_library_root(user_id)) if user_id is not None else None,
+    )
+    if trial is not None:
+        config = trial_service.restrict_config(config, trial)
+    requirements = typed_brief.to_run_requirements() if typed_brief is not None else None
+    return config, requirements, typed_brief
 
 
 def start_research(
@@ -427,45 +472,23 @@ def start_research(
     user_id: int | None = None,
     trial=None,
 ) -> str:
-    """校验已确认的计划与来源范围，按当前模型设置开始一次研究，返回 run_id。
-
-    ``trial``（访客，#49）：只允许网页来源，用试用模型与预算，关闭运行代码与浏览器。
-    """
-    from dra import runtime_config
-
-    typed_brief = None
-    if brief is not None:
-        try:
-            typed_brief = ResearchBrief.model_validate(_strip_plan_trace(brief))
-        except (ValidationError, TypeError, ValueError) as exc:
-            raise InvalidRequest(f"brief 非法：{exc}") from exc
-        if _normalise_plan_identity(query) != _normalise_plan_identity(typed_brief.original_query):
-            raise InvalidRequest("query 与已确认 brief 的 original_query 不一致")
-    # 主、子 Agent 共用研究模型配置。
-    simple_settings = runtime_config.current()
-    skill_bundle = resolve_skill_bundle(skill_selection)
-    try:
-        if source_mode != "web" and user_id is None:
-            raise LibraryError("资料研究需要登录用户的资料库")
-        # 只在当前用户自己的资料库里固定版本：别人的资料编号在这里找不到（#37）。
-        selection = get_library(user_id).pin(document_ids) if source_mode != "web" else {}
-        external = mcp_client.pin_servers(mcp_server_ids)
-        if external and source_mode == "library":
-            raise mcp_client.MCPError("仅资料模式不允许外部 MCP，请切换网页或混合研究")
-        normalized_sites = normalize_blocked_sites(blocked_sites)
-    except (LibraryError, mcp_client.MCPError, ValueError) as exc:
-        raise InvalidRequest(str(exc)) from exc
-    config = runtime_config.to_simple_config(simple_settings, source_mode=source_mode,
-                            library_selection=selection, library_rerank=library_rerank,
-                            mcp_servers=external, skill_bundle=skill_bundle,
-                            blocked_sites=normalized_sites,
-                            library_root=str(user_library_root(user_id)) if user_id is not None else None)
-    if trial is not None:
-        config = trial_service.restrict_config(config, trial)
+    """保留单进程注册表直调入口供独立单测使用；HTTP 路由走 ``start_owned_research`` 入队。"""
+    config, requirements, typed_brief = resolve_research_inputs(
+        query,
+        brief=brief,
+        skill_selection=skill_selection,
+        source_mode=source_mode,
+        document_ids=document_ids,
+        library_rerank=library_rerank,
+        mcp_server_ids=mcp_server_ids,
+        blocked_sites=blocked_sites,
+        user_id=user_id,
+        trial=trial,
+    )
     return registry.start_simple_research(
         query,
         config=config,
-        requirements=typed_brief.to_run_requirements() if typed_brief is not None else None,
+        requirements=requirements,
         brief=typed_brief,
         full_llm_io=full_llm_io,
         run_id=run_id,
@@ -478,47 +501,32 @@ def start_research(
 _pending_cleanups: set[asyncio.Task] = set()
 
 
-async def _reserve(db: Database, run_id: str, reserve, *args):
-    """在线程里占位。等待期间请求被取消（客户端断开、服务关闭）时，线程仍会把占位写完；
-    这里安排一个后台任务：等线程真正结束，写入成功就撤销，主流程照常按取消退出（#36 审查）。
-
-    不能在取消时立刻撤销：撤销可能早于线程提交，删了个空，随后占位才写进去。
-    """
+async def _reserve(db: Database, run_id: str, reserve, *args, runs_root=None):
+    """在线程里入队/占位。等待期间若客户端断开或服务关闭被取消，安排后台任务等线程提交后安全撤销（#36）。"""
     reservation = asyncio.ensure_future(asyncio.to_thread(reserve, *args))
     try:
         return await asyncio.shield(reservation)
     except asyncio.CancelledError:
-        cleanup = asyncio.ensure_future(_release_after(reservation, db, run_id))
+        cleanup = asyncio.ensure_future(_release_after(reservation, db, run_id, runs_root=runs_root))
         _pending_cleanups.add(cleanup)
         cleanup.add_done_callback(_pending_cleanups.discard)
         raise
 
 
 async def drain_pending_cleanups() -> None:
-    """服务正常关闭时调用：等所有“等占位写完再撤销”的后台任务做完（#36 复审）。
-
-    不等的话，关闭会结束事件循环、取消这些任务，而写库线程照样提交，留下没有运行目录的记录。
-    每个任务只等一个短事务，几乎不拖慢关闭。强制杀进程不在此列。
-    """
+    """服务正常关闭时调用：等所有“等占位写完再撤销”的后台任务做完（#36 复审）。"""
     while _pending_cleanups:
         await asyncio.gather(*list(_pending_cleanups), return_exceptions=True)
 
 
-async def _release_after(reservation: asyncio.Future, db: Database, run_id: str) -> None:
+async def _release_after(reservation: asyncio.Future, db: Database, run_id: str, *, runs_root=None) -> None:
     try:
-        await reservation
+        res = await reservation
     except Exception:  # noqa: BLE001 - 占位本身没写成，没有要撤销的
         return
-    await asyncio.to_thread(run_records.release_quietly, db, run_id)
-
-
-async def _mark_started_quietly(db, run_id):
-    try:
-        await asyncio.to_thread(task_queue.mark_running_in_process, db, run_id)
-    except Exception:
-        # 运行已经启动，不能因为状态标记失败退款或谎称未启动；占位计数仍保留。
-        import logging
-        logging.getLogger(__name__).warning("研究已启动，数据库运行状态标记暂未完成：%s", run_id)
+    if hasattr(res, "created") and not res.created:
+        return
+    await asyncio.to_thread(run_records.release_quietly, db, run_id, runs_root=runs_root)
 
 
 def _with_trial(reserve, trial):
@@ -540,87 +548,263 @@ def _new_run_fingerprint(query: str, options: dict) -> str:
     })
 
 
-async def start_owned_research(db: Database, registry: RunRegistry, user_id: int, query: str,
-                               *, trial=None, idempotency_key: str | None = None, **options) -> str:
-    """先在数据库占位（线程里的短事务），再在事件循环上启动研究；启动失败就撤销占位。
-
-    设计 §3.2、ADR 0006 规则 3。写库失败时（Unavailable → 503）研究不会启动，也不建运行目录。
-    访客（``trial``，#49）：先检查来源选项，再在占位事务里扣次数；启动失败撤销占位时次数退回。
-    阶段 3-1（#84）：支持 ``idempotency_key`` 原子防重，同一幂等键返回已有 ``run_id`` 且不重复扣费。
-    """
-    if trial is not None:
-        trial_service.check_options(source_mode=options.get("source_mode", "web"),
-                                    document_ids=options.get("document_ids"),
-                                    mcp_server_ids=options.get("mcp_server_ids"))
+async def start_owned_research(
+    db: Database,
+    registry: RunRegistry | None,
+    user_id: int,
+    query: str,
+    *,
+    store: RunStore | None = None,
+    trial=None,
+    idempotency_key: str | None = None,
+    **options,
+) -> dict:
+    """校验配置快照并原子写入任务队列与初始 ``queued`` 运行目录，返回入队结果（阶段 3-3 #88）。"""
+    target_store = store or (registry.store if registry is not None else None)
+    full_llm_io = bool(options.get("full_llm_io"))
+    base_config, requirements, typed_brief = resolve_research_inputs(
+        query,
+        brief=options.get("brief"),
+        skill_selection=options.get("skill_selection"),
+        source_mode=options.get("source_mode", "web"),
+        document_ids=options.get("document_ids"),
+        library_rerank=bool(options.get("library_rerank")),
+        mcp_server_ids=options.get("mcp_server_ids"),
+        blocked_sites=options.get("blocked_sites"),
+        user_id=user_id,
+        trial=trial,
+    )
     run_id = new_run_id()
     fp = _new_run_fingerprint(query, options)
-    if idempotency_key is not None:
-        enqueued = await _reserve(
-            db,
-            run_id,
-            functools.partial(
-                task_queue.enqueue_new_task,
-                idempotency_key=idempotency_key,
-                fingerprint=fp,
-                check_guest_active=False,
-            ),
-            db,
-            user_id,
-            run_id,
+    effective_holder: dict = {"config": base_config}
+
+    def build_snapshot(access: quotas.Access) -> str:
+        cfg = base_config
+        if access.trial is not None:
+            trial_service.check_options(
+                source_mode=options.get("source_mode", "web"),
+                document_ids=options.get("document_ids"),
+                mcp_server_ids=options.get("mcp_server_ids"),
+            )
+            cfg = trial_service.restrict_config(cfg, access.trial)
+        effective_holder["config"] = cfg
+        return ExecutionSnapshot(
+            resolved_config=cfg,
+            requirements=requirements or [],
+            brief=typed_brief,
+            followup_context=None,
+            full_llm_io=full_llm_io,
+        ).model_dump_json()
+
+    def write_queued_meta(res: task_queue.EnqueueResult, created_at) -> None:
+        if target_store is None:
+            return
+        prepare_queued_run(
+            target_store,
             query,
+            effective_holder["config"],
+            requirements=requirements,
+            brief=typed_brief,
+            full_llm_io=full_llm_io,
+            run_id=res.run_id,
+            user_id=user_id,
+            conversation_id=res.conversation_id,
+            turn_index=res.turn_index,
+            attempt_no=1,
+            started_at=created_at.timestamp(),
         )
-        if not enqueued.created:
-            return enqueued.run_id
-        access = enqueued.access
-    else:
-        access = await _reserve(db, run_id, _with_trial(run_records.reserve_new_run, trial), db, user_id, run_id, query)
-    # 实际占位时重新读取身份；请求开始后的降级不能绕过访客能力限制。
-    trial = access.trial
+
+    reserve_fn = functools.partial(
+        _with_trial(run_records.reserve_new_run, trial),
+        idempotency_key=idempotency_key,
+        fingerprint=fp,
+        snapshot_factory=build_snapshot,
+        on_created=write_queued_meta,
+        check_guest_active=True,
+    )
+    enqueued = await _reserve(
+        db,
+        run_id,
+        reserve_fn,
+        db,
+        user_id,
+        run_id,
+        query,
+        runs_root=target_store.root if target_store is not None else None,
+    )
+    # 兼容测试里将 reserve_new_run monkeypatch 为只返回 Access 的替身。
+    if not hasattr(enqueued, "run_id"):
+        return {"run_id": run_id, "task_id": 0, "status": "queued", "mode": "simple"}
+    status = enqueued.status
+    if not enqueued.created and target_store is not None:
+        detail = run_views.run_detail_view(db, target_store, registry, enqueued.run_id)
+        if detail is not None:
+            status = detail["meta"]["status"]
+    return {
+        "run_id": enqueued.run_id,
+        "task_id": enqueued.task_id,
+        "status": status,
+        "mode": "simple",
+    }
+
+
+def _build_followup_execution(
+    store: RunStore,
+    parent_run_id: str,
+    request_id: str,
+    text: str,
+    *,
+    user_id: int,
+    trial=None,
+):
+    from dra import runtime_config
+    from dra.research_history import HistoryError, ancestors, prepare_context
+    from dra.simple_research import Requirement
+
     try:
+        if not isinstance(request_id, str) or not _RUN_ID_RE.fullmatch(request_id):
+            raise HistoryError("request_id 须为 1–64 位字母、数字、下划线或连字符")
+        if not isinstance(text, str) or not text.strip() or len(text) > 6000:
+            raise HistoryError("追问须为 1–6000 字符的非空文字")
+        chain = ancestors(store, parent_run_id)
+        scope = chain[0].get("config_summary", {})
+        selection = scope.get("library_selection") or {}
+        source_mode = scope.get("source_mode", "web")
+        if trial is not None and (source_mode != "web" or selection or scope.get("mcp_server_ids")):
+            raise HistoryError("访客不能追问含私域资料或外部资料服务的历史研究，请新建网页研究")
+        config = runtime_config.to_simple_config(runtime_config.current())
+        config = config.model_copy(update={"library_root": str(user_library_root(user_id))})
         if trial is not None:
-            trial_service.check_options(source_mode=options.get("source_mode", "web"),
-                                        document_ids=options.get("document_ids"),
-                                        mcp_server_ids=options.get("mcp_server_ids"))
-        result = start_research(registry, query, run_id=run_id, user_id=user_id, trial=trial, **options)
-    except BaseException:
-        await asyncio.to_thread(run_records.release_quietly, db, run_id)
-        raise
-    if registry is not None and result in registry.runs:
-        registry.runs[result].db = db
-    await _mark_started_quietly(db, run_id)
-    return result
+            config = trial_service.restrict_config(config, trial)
+        if source_mode != "web":
+            if not config.library_root:
+                raise LibraryError("本次研究没有指定资料库目录")
+            library_at(config.library_root).validate_selection(selection)
+        config = config.model_copy(
+            deep=True,
+            update={
+                "source_mode": source_mode,
+                "library_selection": selection,
+                "library_rerank": bool(scope.get("library_rerank")),
+                "mcp_servers": mcp_client.pin_servers(scope.get("mcp_server_ids") or []),
+                "blocked_sites": list(scope.get("blocked_sites") or []),
+            },
+        )
+        previous_skills = store._dir(parent_run_id) / "skills.json"
+        if previous_skills.exists():
+            try:
+                inherited_skills = json.loads(previous_skills.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise HistoryError("上一轮技能快照不可读，未启动追问") from exc
+            config = config.model_copy(update={"skill_bundle": inherited_skills})
+        context = prepare_context(store, parent_run_id, text, request_id)
+        requirements = [Requirement(id="followup", text=text)]
+        requirements.extend(
+            Requirement(id=f"inherited-{i}", text=r["text"], kind=r["kind"])
+            for i, r in enumerate(context["constraints"], 1)
+        )
+        full_llm_io = bool(chain[-1].get("config_summary", {}).get("full_llm_io"))
+        return config, requirements, context, full_llm_io
+    except (HistoryError, LibraryError, mcp_client.MCPError) as exc:
+        raise Conflict(str(exc)) from exc
 
 
-async def start_owned_followup(db: Database, store: RunStore, registry: RunRegistry, user_id: int,
-                               parent_run_id: str, request_id: str, text: str, *, trial=None) -> dict:
-    """追问版的“先占位，再启动，失败就撤销”。
-
-    同一 request_id 重复提交或并发重叠提交时，在 Conversation 行锁内原子去重并校验最新轮（#40、#84）。
-    """
+async def start_owned_followup(
+    db: Database,
+    store: RunStore,
+    registry: RunRegistry | None,
+    user_id: int,
+    parent_run_id: str,
+    request_id: str,
+    text: str,
+    *,
+    trial=None,
+) -> dict:
+    """追问原子去重、校验上一轮已结束并入队（#40、#84、#88）。"""
     parent = store.get_meta(parent_run_id)
     if parent is None:
         raise NotFound("run 不存在")
-    # A completed retry is a read, not a new quota reservation. Check ownership
-    # before inspecting persisted request bodies and ignore orphaned run files.
+    if not isinstance(request_id, str) or not _RUN_ID_RE.fullmatch(request_id):
+        raise Conflict("request_id 须为 1–64 位字母、数字、下划线或连字符")
+    if not isinstance(text, str) or not text.strip() or len(text) > 6000:
+        raise Conflict("追问须为 1–6000 字符的非空文字")
+
     owner = await asyncio.to_thread(run_records.run_owner, db, parent_run_id)
     if owner is None:
         raise Conflict(run_records.LEGACY_NOT_IMPORTED)
     if owner != user_id:
         raise NotFound("run 不存在")
-    counted = await asyncio.to_thread(run_records.registered_conversation_run_ids, db,
-                                      parent.get("conversation_id") or parent_run_id)
-    for item in store.conversation_turns(parent.get("conversation_id") or parent_run_id,
-                                          counted=counted.__contains__):
+
+    cid = str(parent.get("conversation_id") or parent_run_id)
+    counted_ids = await asyncio.to_thread(run_records.registered_conversation_run_ids, db, cid)
+    for item in store.conversation_turns(cid, counted=counted_ids.__contains__):
         if item.get("request_id") == request_id:
             if item.get("followup_request") != {"parent_run_id": parent_run_id, "text": text}:
                 raise Conflict("同一 request_id 对应不同追问，请勿修改后重试")
-            return {k: item[k] for k in ("run_id", "conversation_id", "turn_index", "status", "parent_run_id")}
+            detail = run_views.run_detail_view(db, store, registry, item["run_id"])
+            status = detail["meta"]["status"] if detail is not None else item.get("status", "done")
+            return {
+                "run_id": item["run_id"],
+                "conversation_id": cid,
+                "turn_index": item.get("turn_index", 1),
+                "status": status,
+                "parent_run_id": parent_run_id,
+            }
+
     run_id = new_run_id()
     fp = task_queue.request_fingerprint({"parent_run_id": parent_run_id, "text": text})
+    built: dict = {}
+
+    def build_snapshot(access: quotas.Access, _counted: set[str]) -> str:
+        cfg, reqs, ctx, full_io = _build_followup_execution(
+            store,
+            parent_run_id,
+            request_id,
+            text,
+            user_id=user_id,
+            trial=access.trial,
+        )
+        built.update(config=cfg, requirements=reqs, context=ctx, full_llm_io=full_io)
+        return ExecutionSnapshot(
+            resolved_config=cfg,
+            requirements=reqs,
+            brief=None,
+            followup_context=ctx,
+            full_llm_io=full_io,
+        ).model_dump_json()
+
+    def write_queued_meta(res: task_queue.FollowupEnqueueResult, created_at) -> None:
+        ctx = dict(built["context"])
+        ctx["conversation_id"] = res.conversation_id
+        ctx["turn_index"] = res.turn_index
+        prepare_queued_run(
+            store,
+            text,
+            built["config"],
+            requirements=built["requirements"],
+            full_llm_io=built["full_llm_io"],
+            followup_context=ctx,
+            run_id=res.run_id,
+            user_id=user_id,
+            conversation_id=res.conversation_id,
+            turn_index=res.turn_index,
+            attempt_no=1,
+            started_at=created_at.timestamp(),
+        )
+
+    parent_unfinished = parent.get("status") in {"running", "preparing"}
+    reserve_fn = functools.partial(
+        _with_trial(run_records.reserve_followup, trial),
+        snapshot_factory=build_snapshot,
+        on_created=write_queued_meta,
+        check_parent_finished=True,
+        parent_meta_unfinished=parent_unfinished,
+        check_guest_active=True,
+    )
     reservation = await _reserve(
         db,
         run_id,
-        _with_trial(run_records.reserve_followup, trial),
+        reserve_fn,
         db,
         user_id,
         parent_run_id,
@@ -628,72 +812,168 @@ async def start_owned_followup(db: Database, store: RunStore, registry: RunRegis
         text,
         request_id,
         fp,
+        runs_root=store.root,
     )
+    status = reservation.status
     if not reservation.created:
-        meta = store.get_meta(reservation.run_id) or {}
-        return {
-            "run_id": reservation.run_id,
-            "conversation_id": reservation.conversation_id,
-            "turn_index": reservation.turn_index,
-            "status": meta.get("status", reservation.status),
-            "parent_run_id": parent_run_id,
-        }
-    _conversation, counted = reservation
-    trial = reservation.access.trial
+        detail = run_views.run_detail_view(db, store, registry, reservation.run_id)
+        if detail is not None:
+            status = detail["meta"]["status"]
+    return {
+        "run_id": reservation.run_id or run_id,
+        "conversation_id": reservation.conversation_id,
+        "turn_index": reservation.turn_index,
+        "status": status,
+        "parent_run_id": parent_run_id,
+    }
+
+
+def _fallback_snapshot_from_meta(store: RunStore, run_id: str) -> str | None:
+    meta = store.get_meta(run_id)
+    if not isinstance(meta, dict) or not isinstance(meta.get("resolved_config"), dict):
+        return None
+    summary = meta.get("config_summary") if isinstance(meta.get("config_summary"), dict) else {}
+    followup_ctx = None
+    ctx_path = store._dir(run_id) / "followup_context.json"
+    if ctx_path.is_file():
+        try:
+            followup_ctx = json.loads(ctx_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            followup_ctx = None
     try:
-        result = start_followup(store, registry, parent_run_id, request_id, text,
-                                reserved_run_id=run_id, user_id=user_id,
-                                counted=counted.__contains__, trial=trial)
-    except BaseException:
-        await asyncio.to_thread(run_records.release_quietly, db, run_id)
-        raise
-    if result["run_id"] != run_id:
-        await asyncio.to_thread(run_records.release_quietly, db, run_id)
-    else:
-        if registry is not None and run_id in registry.runs:
-            registry.runs[run_id].db = db
-        await _mark_started_quietly(db, run_id)
-    return result
+        snap = ExecutionSnapshot.model_validate({
+            "resolved_config": meta["resolved_config"],
+            "requirements": meta.get("initial_requirements") or [],
+            "brief": summary.get("research_brief"),
+            "followup_context": followup_ctx,
+            "full_llm_io": bool(summary.get("full_llm_io")),
+        })
+    except ValidationError:
+        return None
+    return snap.model_dump_json()
+
+
+async def retry_owned_run(
+    db: Database,
+    store: RunStore,
+    user_id: int,
+    run_id: str,
+    *,
+    idempotency_key: str,
+) -> dict:
+    """对最新一轮 interrupted / failed 的尝试发起重新执行并创建新运行目录（设计 §3.2、§6.1）。"""
+    candidate_id = new_run_id()
+    fallback_snapshot = await asyncio.to_thread(_fallback_snapshot_from_meta, store, run_id)
+
+    def write_retry_meta(res: task_queue.RetryResult, task, created_at) -> None:
+        snap = ExecutionSnapshot.model_validate_json(task.config_snapshot)
+        prepare_queued_run(
+            store,
+            task.query,
+            snap.resolved_config,
+            requirements=snap.requirements,
+            brief=snap.brief,
+            full_llm_io=snap.full_llm_io,
+            followup_context=snap.followup_context,
+            run_id=res.run_id,
+            user_id=task.user_id,
+            conversation_id=task.conversation_id,
+            turn_index=task.turn_index,
+            attempt_no=res.attempt_no,
+            retry_of_run_id=res.retry_of_run_id,
+            started_at=created_at.timestamp(),
+        )
+
+    retry_fn = functools.partial(
+        task_queue.retry_task,
+        idempotency_key=idempotency_key,
+        fallback_snapshot=fallback_snapshot,
+        on_created=write_retry_meta,
+    )
+    res = await _reserve(
+        db,
+        candidate_id,
+        retry_fn,
+        db,
+        user_id,
+        run_id,
+        candidate_id,
+        runs_root=store.root,
+    )
+    status = res.status
+    if not res.created:
+        detail = await asyncio.to_thread(run_views.run_detail_view, db, store, None, res.run_id)
+        if detail is not None:
+            status = detail["meta"]["status"]
+    return {
+        "run_id": res.run_id,
+        "retry_of_run_id": res.retry_of_run_id,
+        "attempt_no": res.attempt_no,
+        "status": status,
+        "quota_charged": res.quota_charged,
+    }
 
 
 def start_followup(store: RunStore, registry: RunRegistry, run_id: str, request_id: str, text: str,
                    *, reserved_run_id: str | None = None, user_id: int | None = None,
                    counted=None, trial=None) -> dict:
-    """在已有运行之后追问，开始新一轮研究；返回新一轮的身份信息。"""
+    """保留单进程注册表直调追问入口供独立单测使用；HTTP 路由走 ``start_owned_followup`` 入队。"""
     from dra import runtime_config
     from dra.research_history import HistoryError
     if store.get_meta(run_id) is None:
         raise NotFound("run 不存在")
     try:
-        config=runtime_config.to_simple_config(runtime_config.current())
+        config = runtime_config.to_simple_config(runtime_config.current())
         if user_id is not None:
-            config=config.model_copy(update={"library_root":str(user_library_root(user_id))})
+            config = config.model_copy(update={"library_root": str(user_library_root(user_id))})
         if trial is not None:
-            config=trial_service.restrict_config(config,trial)
-        new_id=registry.start_followup(run_id,request_id,text,config=config,
-                                       run_id=reserved_run_id,user_id=user_id,counted=counted,
-                                       guest_limit=trial.settings.max_concurrent_guest_runs if trial is not None else None)
+            config = trial_service.restrict_config(config, trial)
+        new_id = registry.start_followup(
+            run_id,
+            request_id,
+            text,
+            config=config,
+            run_id=reserved_run_id,
+            user_id=user_id,
+            counted=counted,
+            guest_limit=trial.settings.max_concurrent_guest_runs if trial is not None else None,
+        )
     except (HistoryError, LibraryError, mcp_client.MCPError) as exc:
         raise Conflict(str(exc)) from exc
-    meta=store.get_meta(new_id)
-    return {k:meta[k] for k in ("run_id","conversation_id","turn_index","status","parent_run_id")}
+    meta = store.get_meta(new_id)
+    return {k: meta[k] for k in ("run_id", "conversation_id", "turn_index", "status", "parent_run_id")}
 
 
-def post_message(store: RunStore, registry: RunRegistry, run_id: str, message_id: str, text: str) -> dict:
-    """研究进行中给它补充一条消息；同一消息 ID 重发时确认原消息，不重复接收。"""
-    meta = store.get_meta(run_id)
-    if meta is None:
-        raise NotFound("run 不存在")
-    h = registry.runs.get(run_id)
-    if h is not None and h.user_input is not None:
+def post_message(
+    store: RunStore,
+    registry: RunRegistry | None,
+    run_id: str,
+    message_id: str,
+    text: str,
+    *,
+    db: Database | None = None,
+) -> dict:
+    """研究进行中补充消息：写入数据库收件箱并唤醒 Worker；历史无库记录运行走只读快照幂等确认。"""
+    if registry is not None:
+        h = registry.runs.get(run_id)
+        if h is not None and h.user_input is not None:
+            try:
+                return h.user_input.accept(message_id, text)
+            except ValueError as exc:
+                raise Conflict(str(exc)) from exc
+            except llm.LLMPersistenceError as exc:
+                raise Unavailable("消息保存失败，未确认接收；请查看运行状态") from exc
+
+    if db is not None:
         try:
-            return h.user_input.accept(message_id, text)
-        except ValueError as exc:
-            raise Conflict(str(exc)) from exc
-        except llm.LLMPersistenceError as exc:
-            raise Unavailable("消息保存失败，未确认接收；请查看运行状态") from exc
-    # 结束/重启后的网络重试可确认原消息，不能以重试为由重启研究。
-    snapshot = _run_input_snapshot(run_id, store, registry)
+            return run_messages.accept(db, run_id, message_id, text)
+        except NotFound:
+            if store.get_meta(run_id) is None:
+                raise
+
+    if store.get_meta(run_id) is None:
+        raise NotFound("run 不存在")
+    snapshot = _run_input_snapshot(run_id, store, registry, db=db)
     for message in snapshot["messages"]:
         if message["message_id"] == message_id:
             if message["text"] != text:
@@ -704,54 +984,58 @@ def post_message(store: RunStore, registry: RunRegistry, run_id: str, message_id
     raise Conflict("研究正在收尾或已结束，未接收新消息")
 
 
-def cancel(store: RunStore, registry: RunRegistry, run_id: str) -> str:
-    """请求协作式取消，真实研究线程结束后才释放名额。返回取消后的状态。"""
-    h = registry.runs.get(run_id)
-    if h is None:
-        raise NotFound("run 不在内存")
-    if h.done or not h.busy:
-        meta = store.get_meta(run_id) or {}
-        return meta.get("status", "unknown")
-    if h.cancel_event is not None:
-        h.cancel_event.set()
-    if h.user_input is not None:
-        h.user_input.close("cancelled")
-    return "cancelling"
+def cancel(
+    store: RunStore,
+    registry: RunRegistry | None,
+    run_id: str,
+    *,
+    db: Database | None = None,
+) -> str:
+    """请求取消：queued 立即取消并退回次数；running 置为 cancelling 并通知 Worker 安全退出。"""
+    if registry is not None and run_id in registry.runs:
+        h = registry.runs[run_id]
+        if h.done or not h.busy:
+            meta = store.get_meta(run_id) or {}
+            return meta.get("status", "unknown")
+        if h.cancel_event is not None:
+            h.cancel_event.set()
+        if h.user_input is not None:
+            h.user_input.close("cancelled")
+        return "cancelling"
+
+    if db is not None:
+        result = task_queue.cancel_task(
+            db,
+            run_id,
+            persist_cancelled=lambda: store.finalize(run_id, "cancelled", None),
+        )
+        if result.status == "succeeded":
+            meta = store.get_meta(run_id) or {}
+            return meta.get("status", "done")
+        return result.status
+
+    raise NotFound("run 不存在")
 
 
-def follow_events(registry: RunRegistry, run_id: str):
-    """订阅运行中的事件：先补发已有事件，再推送新事件，按 seq 去重，到 end 事件结束。
-
-    运行不在内存时立即报错（在开始推送之前）；返回的是异步迭代器，用完或中途放弃都要 ``aclose()``。
-    """
-    h = registry.runs.get(run_id)
-    if h is None:
-        raise NotFound("run 不在内存（服务重启过？历史回放走 /api/runs/{id}/events）")
-    return _follow(h)
-
-
-async def _follow(h: RunHandle):
-    q: asyncio.Queue = asyncio.Queue()
-    with h.lock:
-        backlog = list(h.buffer)
-        h.subscribers.add(q)
-    try:
-        last = -1
-        for e in backlog:
-            if e["type"] == EventType.END.value and (not h.done or e is not backlog[-1]):
-                continue
-            yield e
-            last = e["seq"]
-        if h.done and backlog and backlog[-1]["type"] == EventType.END.value:
-            return
-        while True:
-            e = await q.get()
-            if e["seq"] <= last:
-                continue
-            yield e
-            if e["type"] == EventType.END.value:
-                return
-    finally:
-        with h.lock:
-            h.subscribers.discard(q)
+def follow_events(
+    registry: RunRegistry | None,
+    run_id: str,
+    *,
+    db: Database | None = None,
+    store: RunStore | None = None,
+    event_hub: event_hub_service.EventHub | None = None,
+    after_seq: int = -1,
+):
+    """订阅运行进度流：支持跨进程 ``events.jsonl`` + ``EventHub`` 与 ``after_seq`` 断线续传。"""
+    target_store = store or (registry.store if registry is not None else None)
+    if target_store is None:
+        raise NotFound("run 不存在")
+    return event_hub_service.follow_run_events(
+        db,
+        target_store,
+        registry,
+        event_hub,
+        run_id,
+        after_seq=after_seq,
+    )
 

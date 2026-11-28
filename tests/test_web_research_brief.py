@@ -248,7 +248,7 @@ class TestResearchWithBrief:
             resp = client.post(
                 "/api/research", json={"query": QUERY, "mode": "simple", "brief": BRIEF}
             )
-            assert resp.status_code == 200, resp.text
+            assert resp.status_code == 202, resp.text
             run_id = resp.json()["run_id"]
             detail = _wait_done(client, run_id)
             result = client.get(f"/api/runs/{run_id}/simple").json()

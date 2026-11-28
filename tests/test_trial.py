@@ -88,17 +88,18 @@ def _counters(db):
 # ---- 收紧 ------------------------------------------------------------------------
 
 def test_guest_research_runs_on_the_trial_model_with_web_only(world):
+    from dra.simple_research import SimpleConfig
+
     client, _ = world["guest"]("octo")
-    assert _research(client).status_code == 200
-    kwargs = world["started"][-1]
-    config = kwargs["config"]
+    resp = _research(client)
+    assert resp.status_code == 202
+    config = SimpleConfig.model_validate(world["store"].get_meta(resp.json()["run_id"])["resolved_config"])
     assert (config.adapter.provider, config.adapter.model) == ("deepseek", "deepseek-chat")
     assert config.execution.enabled is False and config.browser.enabled is False
     assert config.mcp_servers == [] and config.source_mode == "web" and config.vision.provider == ""
     defaults = runtime_config.TrialSettings()
     assert (config.wall_timeout_s, config.max_llm_calls, config.max_tool_calls) == (
         defaults.wall_timeout_s, defaults.max_llm_calls, defaults.max_tool_calls)
-    assert kwargs["guest_limit"] == defaults.max_concurrent_guest_runs
 
 
 @pytest.mark.parametrize("extra, message", [
@@ -110,7 +111,7 @@ def test_guests_cannot_pick_private_sources_and_are_not_charged(world, extra, me
     client, _ = world["guest"]("octo")
     response = _research(client, **extra)
     assert response.status_code == 400 and message in response.json()["detail"]
-    assert _counters(world["db"]) == {} and world["started"] == []
+    assert _counters(world["db"]) == {} and world["store"].list_runs() == []
 
 
 def test_guests_cannot_use_the_library(world):
@@ -129,20 +130,30 @@ def test_trial_closed_until_a_model_is_chosen(world):
     assert _brief(client).status_code == 503
     assert client.get("/api/me").json()["trial"]["open"] is False
     member, _ = world["member"]("alice@example.com")
-    assert _research(member).status_code == 200  # 非访客不受影响
+    assert _research(member).status_code == 202  # 非访客不受影响
 
 
 # ---- 研究次数 --------------------------------------------------------------------
 
 def test_daily_research_limit_per_guest_then_overall(world):
+    from dra.api.services import task_queue
+
     _set_trial(per_user_daily_runs=2, global_daily_runs=3)
     first, _ = world["guest"]("octo")
-    assert [_research(first).status_code for _ in range(2)] == [200, 200]
+    r1 = _research(first)
+    assert r1.status_code == 202
+    # 访客同时最多 1 个未结束研究：完成第 1 个后再发第 2 个。
+    task_queue.complete_attempt(world["db"], r1.json()["run_id"], outcome="succeeded", delivery_status="done")
+    r2 = _research(first)
+    assert r2.status_code == 202
+    task_queue.complete_attempt(world["db"], r2.json()["run_id"], outcome="succeeded", delivery_status="done")
     third = _research(first)
     assert third.status_code == 429 and "你今天的试用研究次数用完了" in third.json()["detail"]
     assert first.get("/api/me").json()["trial"]["runs_left"] == 0
     second, _ = world["guest"]("hubot")
-    assert _research(second).status_code == 200
+    r_second = _research(second)
+    assert r_second.status_code == 202
+    task_queue.complete_attempt(world["db"], r_second.json()["run_id"], outcome="succeeded", delivery_status="done")
     blocked = _research(second)
     assert blocked.status_code == 429 and "今天的试用研究名额已经用完了" in blocked.json()["detail"]
     assert _counters(world["db"])[("guests", "run")] == 3
@@ -150,38 +161,33 @@ def test_daily_research_limit_per_guest_then_overall(world):
         assert session.scalar(select(func.count()).select_from(RunAttempt)) == 3
     # 用户与管理员不受影响。
     member, _ = world["member"]("alice@example.com")
-    assert [_research(member).status_code for _ in range(4)] == [200] * 4
+    assert [_research(member).status_code for _ in range(4)] == [202] * 4
 
 
-def test_failed_start_gives_the_attempt_back(world, monkeypatch):
+def test_queued_cancel_gives_the_attempt_back(world):
     _set_trial(per_user_daily_runs=1)
     client, _ = world["guest"]("octo")
-    full = {"on": True}
-
-    def start(query, **kwargs):
-        if full["on"]:
-            raise run_service.ActiveRunLimitError("现在使用的人较多，请稍后再试。")
-        return kwargs["run_id"]
-
-    monkeypatch.setattr(world["registry"], "start_simple_research", start)
-    assert _research(client).status_code == 429
+    queued = _research(client)
+    assert queued.status_code == 202
+    assert client.post(f"/api/research/{queued.json()['run_id']}/cancel").json()["status"] == "cancelled"
     assert set(_counters(world["db"]).values()) == {0}
-    with world["db"].session() as session:
-        assert session.scalar(select(func.count()).select_from(RunAttempt)) == 0
-    full["on"] = False
-    assert _research(client).status_code == 200  # 退回的那次还能用
+    assert _research(client).status_code == 202  # 排队取消退回的那次还能用
 
 
 def test_the_count_resets_at_local_midnight(world, monkeypatch):
+    from dra.api.services import task_queue
+
     _set_trial(per_user_daily_runs=1)
     client, user = world["guest"]("octo")
-    assert _research(client).status_code == 200
+    first = _research(client)
+    assert first.status_code == 202
+    task_queue.complete_attempt(world["db"], first.json()["run_id"], outcome="succeeded", delivery_status="done")
     assert _research(client).status_code == 429
     resets_at = client.get("/api/me").json()["trial"]["resets_at"]
     assert resets_at.endswith("T00:00:00+08:00")  # 北京时间 0 点
     tomorrow = utcnow() + timedelta(days=1)
     monkeypatch.setattr(trial, "utcnow", lambda: tomorrow)
-    assert _research(client).status_code == 200
+    assert _research(client).status_code == 202
 
 
 def test_followups_count_as_research(world):
@@ -237,7 +243,7 @@ def test_planning_is_charged_before_the_model_is_called(world, endpoint):
 def test_no_planning_once_research_is_used_up(world):
     _set_trial(per_user_daily_runs=1)
     client, _ = world["guest"]("octo")
-    assert _research(client).status_code == 200
+    assert _research(client).status_code == 202
     response = _brief(client)
     assert response.status_code == 429 and "研究次数" in response.json()["detail"]
     assert world["briefs"] == []

@@ -55,6 +55,9 @@ def test_live_input_idempotency_finish_and_history(isolated_web, monkeypatch):
 
 
 def test_input_storage_failure_returns_error_not_success(isolated_web, monkeypatch):
+    from dra.api.services import run_messages
+    from dra.api.services.errors import Unavailable
+
     entered, release = threading.Event(), threading.Event()
     original = research.run_minimal_research
     def model(*args, **kwargs):
@@ -65,6 +68,19 @@ def test_input_storage_failure_returns_error_not_success(isolated_web, monkeypat
     with TestClient(web.app) as client:
         run_id = client.post('/api/research', json={'query': '研究', 'mode': 'simple'}).json()['run_id']
         assert entered.wait(2)
+        real_accept = run_messages.accept
+        fail_db = {'on': True}
+        def maybe_fail_db(*args, **kwargs):
+            if fail_db['on']:
+                raise Unavailable('模拟收件箱写库失败')
+            return real_accept(*args, **kwargs)
+        monkeypatch.setattr(run_messages, 'accept', maybe_fail_db)
+        response = client.post(f'/api/research/{run_id}/messages',
+            json={'message_id': 'u1', 'text': '写库失败不能确认接收'})
+        assert response.status_code == 503
+
+        # 恢复写库后让 Worker 写 events.jsonl 失败：研究不能静默交稿，须标为 failed。
+        fail_db['on'] = False
         append = isolated_web[0].append_event
         def broken(rid, event):
             if event.get('type') == 'research_input' and event.get('kind') == 'accepted':
@@ -72,9 +88,9 @@ def test_input_storage_failure_returns_error_not_success(isolated_web, monkeypat
             return append(rid, event)
         monkeypatch.setattr(isolated_web[0], 'append_event', broken)
         try:
-            response = client.post(f'/api/research/{run_id}/messages',
+            accepted = client.post(f'/api/research/{run_id}/messages',
                 json={'message_id': 'u1', 'text': '不要丢掉我的消息'})
-            assert response.status_code == 503
+            assert accepted.status_code == 202
         finally:
             release.set()
         detail = _wait_done(client, run_id)

@@ -61,10 +61,12 @@ def test_execution_logs_are_bounded_and_path_checked(artifacts_web):
 
 
 @pytest.mark.docker
-def test_http_research_generates_files_and_records_commands(tmp_path,monkeypatch):
+def test_http_research_generates_files_and_records_commands(tmp_path,monkeypatch,database):
+    import threading
     from dra import research,runtime_config,simple_research as sr
     from dra.execution import ExecutionConfig
     from dra.evidence_judge import JudgeConfig
+    from dra.worker.service import Worker,WorkerSettings
     from test_simple_research import Script,_turn,_full_sequence,_doc
     from test_web_research_e2e import _wait_done
     store=RunStore(tmp_path/'runs');registry=run_service.RunRegistry(store)
@@ -80,26 +82,33 @@ def test_http_research_generates_files_and_records_commands(tmp_path,monkeypatch
     original=research.run_minimal_research
     def run(*args,**kwargs):return original(*args,**kwargs,model_call=script,search_fn=lambda q:[_doc()],ref_resolver=script)
     monkeypatch.setattr(research,'run_minimal_research',run)
-    with TestClient(web.app) as client:
-        response=client.post('/api/research',json={'mode':'simple','query':'测试文件交付'})
-        assert response.status_code==200,response.text
-        rid=response.json()['run_id'];_wait_done(client,rid,timeout=20)
-        payload=client.get(f'/api/runs/{rid}/simple').json()
-        assert len(payload['artifacts'])==2,payload
-        assert payload['execution_summary']['state']=='released'
-        for item in payload['artifacts']:
-            response=client.get(f'/api/runs/{rid}/artifacts/{item["artifact_id"]}/download')
-            assert hashlib.sha256(response.content).hexdigest()==item['sha256']
-        events=[json.loads(line) for line in (store._dir(rid)/'events.jsonl').read_text().splitlines()]
-        call=next(e for e in events if e.get('tool')=='bash' and e.get('phase')=='done')
-        assert call['display']['exit_code']==0 and call['display']['command'].startswith('dra-render')
+    worker=Worker(database,store,WorkerSettings(concurrency=1,heartbeat_interval=0.05))
+    wt=threading.Thread(target=worker.run,daemon=True);wt.start()
+    try:
+        with TestClient(web.app) as client:
+            response=client.post('/api/research',json={'mode':'simple','query':'测试文件交付'})
+            assert response.status_code==202,response.text
+            rid=response.json()['run_id'];_wait_done(client,rid,timeout=20)
+            payload=client.get(f'/api/runs/{rid}/simple').json()
+            assert len(payload['artifacts'])==2,payload
+            assert payload['execution_summary']['state']=='released'
+            for item in payload['artifacts']:
+                response=client.get(f'/api/runs/{rid}/artifacts/{item["artifact_id"]}/download')
+                assert hashlib.sha256(response.content).hexdigest()==item['sha256']
+            events=[json.loads(line) for line in (store._dir(rid)/'events.jsonl').read_text().splitlines()]
+            call=next(e for e in events if e.get('tool')=='bash' and e.get('phase')=='done')
+            assert call['display']['exit_code']==0 and call['display']['command'].startswith('dra-render')
+    finally:
+        worker.request_stop();wt.join(timeout=5)
 
 
 @pytest.mark.docker
-def test_http_native_html_only_keeps_layout_and_source_links(tmp_path,monkeypatch):
+def test_http_native_html_only_keeps_layout_and_source_links(tmp_path,monkeypatch,database):
+    import threading
     from dra import research,runtime_config,simple_research as sr
     from dra.execution import ExecutionConfig
     from dra.evidence_judge import JudgeConfig
+    from dra.worker.service import Worker,WorkerSettings
     from test_simple_research import Script,_turn,_full_sequence,_doc
     from test_web_research_e2e import _wait_done
     page=(Path(__file__).parent/'fixtures/interactive-report.html').read_text()
@@ -121,31 +130,38 @@ def test_http_native_html_only_keeps_layout_and_source_links(tmp_path,monkeypatc
     brief={'original_query':query,'objective':query,
            'requirements':[{'id':'goal','text':'解释同步方式并交付网页','output_formats':['html']}],
            'route':[{'id':'verify','text':'核对同步关系'}],'needs_confirmation':False,'confirmation_reason':'验收范围明确'}
-    with TestClient(web.app) as client:
-        response=client.post('/api/research',json={'mode':'simple','query':query,'brief':brief})
-        assert response.status_code==200,response.text
-        rid=response.json()['run_id'];_wait_done(client,rid,timeout=20)
-        result=client.get(f'/api/runs/{rid}/simple').json()
-        assert result['delivery_status']=='delivered',result
-        assert [a['format'] for a in result['artifacts']]==['html']
-        assert result['artifact_errors']==[]
-        assert 'output_formats=["html"]' in str(script.seen[0])
-        artifact=result['artifacts'][0]
-        for action in ('preview','download'):
-            response=client.get(f'/api/runs/{rid}/artifacts/{artifact["artifact_id"]}/{action}')
-            assert response.status_code==200,response.text
-            assert response.content==page.encode()
-            assert 'content-security-policy' not in response.headers
-        assert not list(store._dir(rid).rglob('*.pdf'))
-        assert not any(row['tool']=='bash' for row in script.context.receipts)
+    worker=Worker(database,store,WorkerSettings(concurrency=1,heartbeat_interval=0.05))
+    wt=threading.Thread(target=worker.run,daemon=True);wt.start()
+    try:
+        with TestClient(web.app) as client:
+            response=client.post('/api/research',json={'mode':'simple','query':query,'brief':brief})
+            assert response.status_code==202,response.text
+            rid=response.json()['run_id'];_wait_done(client,rid,timeout=20)
+            result=client.get(f'/api/runs/{rid}/simple').json()
+            assert result['delivery_status']=='delivered',result
+            assert [a['format'] for a in result['artifacts']]==['html']
+            assert result['artifact_errors']==[]
+            assert 'output_formats=["html"]' in str(script.seen[0])
+            artifact=result['artifacts'][0]
+            for action in ('preview','download'):
+                response=client.get(f'/api/runs/{rid}/artifacts/{artifact["artifact_id"]}/{action}')
+                assert response.status_code==200,response.text
+                assert response.content==page.encode()
+                assert 'content-security-policy' not in response.headers
+            assert not list(store._dir(rid).rglob('*.pdf'))
+            assert not any(row['tool']=='bash' for row in script.context.receipts)
+    finally:
+        worker.request_stop();wt.join(timeout=5)
 
 
 @pytest.mark.docker
-def test_http_followups_edit_same_workspace_and_old_deliveries_survive_restart(tmp_path,monkeypatch):
-    import time
+def test_http_followups_edit_same_workspace_and_old_deliveries_survive_restart(tmp_path,monkeypatch,database):
+    import threading
     from dra import research,runtime_config,simple_research as sr
     from dra.execution import ExecutionConfig
+    from dra.execution_pool import shutdown_pools
     from dra.evidence_judge import JudgeConfig
+    from dra.worker.service import Worker,WorkerSettings
     from test_simple_research import Script,_turn
     from test_web_research_e2e import _wait_done
     store=RunStore(tmp_path/'runs');registry=run_service.RunRegistry(store)
@@ -176,8 +192,6 @@ def test_http_followups_edit_same_workspace_and_old_deliveries_survive_restart(t
     delivered=[]
     def collect(client,rid):
         _wait_done(client,rid,timeout=20)
-        until=time.monotonic()+3
-        while registry.runs[rid].busy and time.monotonic()<until: time.sleep(.01)
         result=client.get(f'/api/runs/{rid}/simple').json()
         assert result['execution_summary']['state']=='released',result
         assert len(result['artifacts'])==1,result
@@ -189,23 +203,33 @@ def test_http_followups_edit_same_workspace_and_old_deliveries_survive_restart(t
         for old_url,old_bytes in delivered:
             assert client.get(old_url).content==old_bytes
         return result
-    with TestClient(web.app) as client:
-        first=client.post('/api/research',json={'mode':'simple','query':'创建一个测试报告文件'}).json()['run_id']
-        a=collect(client,first)
-        response=client.post(f'/api/research/{first}/followup',json={'request_id':'edit-2','text':'把报告改成版本 2'})
-        assert response.status_code==202,response.text
-        second=response.json()['run_id'];b=collect(client,second)
-        assert b['execution_summary']['reused_container']
-        assert a['execution_summary']['container_id']==b['execution_summary']['container_id']
-        assert json.loads(calls[1].context.receipts[0]['payload'])['content']==body(1)
-        assert 'report.md' in str(calls[1].seen[0]) and first in str(calls[1].seen[0])
-    # lifespan 已关闭旧池；模拟新进程的运行注册表，保持磁盘数据。
-    registry=run_service.RunRegistry(store);monkeypatch.setattr(web.app.state, 'registry',registry)
-    with TestClient(web.app) as client:
-        response=client.post(f'/api/research/{second}/followup',json={'request_id':'edit-3','text':'把报告改成版本 3'})
-        assert response.status_code==202,response.text
-        third=response.json()['run_id'];c=collect(client,third)
-        assert not c['execution_summary']['reused_container']
-        assert c['execution_summary']['container_id']!=b['execution_summary']['container_id']
-        assert json.loads(calls[2].context.receipts[0]['payload'])['content']==body(2)
-        assert client.get(f'/api/conversations/{first}').json()['total']==3
+    worker1=Worker(database,store,WorkerSettings(concurrency=1,heartbeat_interval=0.05))
+    wt1=threading.Thread(target=worker1.run,daemon=True);wt1.start()
+    try:
+        with TestClient(web.app) as client:
+            first=client.post('/api/research',json={'mode':'simple','query':'创建一个测试报告文件'}).json()['run_id']
+            a=collect(client,first)
+            response=client.post(f'/api/research/{first}/followup',json={'request_id':'edit-2','text':'把报告改成版本 2'})
+            assert response.status_code==202,response.text
+            second=response.json()['run_id'];b=collect(client,second)
+            assert b['execution_summary']['reused_container']
+            assert a['execution_summary']['container_id']==b['execution_summary']['container_id']
+            assert json.loads(calls[1].context.receipts[0]['payload'])['content']==body(1)
+            assert 'report.md' in str(calls[1].seen[0]) and first in str(calls[1].seen[0])
+    finally:
+        worker1.request_stop();wt1.join(timeout=5)
+        shutdown_pools(store.root)
+    # 模拟 Worker 重启（旧沙箱池已关闭），持久工作区和历史交付仍然完好。
+    worker2=Worker(database,store,WorkerSettings(concurrency=1,heartbeat_interval=0.05))
+    wt2=threading.Thread(target=worker2.run,daemon=True);wt2.start()
+    try:
+        with TestClient(web.app) as client:
+            response=client.post(f'/api/research/{second}/followup',json={'request_id':'edit-3','text':'把报告改成版本 3'})
+            assert response.status_code==202,response.text
+            third=response.json()['run_id'];c=collect(client,third)
+            assert not c['execution_summary']['reused_container']
+            assert c['execution_summary']['container_id']!=b['execution_summary']['container_id']
+            assert json.loads(calls[2].context.receipts[0]['payload'])['content']==body(2)
+            assert client.get(f'/api/conversations/{first}').json()['total']==3
+    finally:
+        worker2.request_stop();wt2.join(timeout=5)

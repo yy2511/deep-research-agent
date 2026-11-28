@@ -36,17 +36,19 @@ def _empty(database):
 # ---- 发起研究 --------------------------------------------------------------------
 
 def test_new_research_is_recorded_before_it_starts(isolated_web, monkeypatch, database, logged_in_user):
-    store, registry = isolated_web
+    from dra import research as research_entry
+
+    store, _registry = isolated_web
     _install_boundaries(monkeypatch)
     seen_at_start = []
-    original = registry.start_simple_research
+    original = research_entry.run_minimal_research
 
-    def start(*args, **kwargs):
-        # 启动那一刻，占位已经在库里（先占位，再启动）。
+    def wrapped(*args, **kwargs):
+        # Worker 实际开跑那一刻，数据库记录已经在库里（先入队登记，再由 Worker 领取开跑）。
         seen_at_start.append(_rows(database)["attempts"])
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(registry, "start_simple_research", start)
+    monkeypatch.setattr(research_entry, "run_minimal_research", wrapped)
     with TestClient(web.app) as client:
         run_id = client.post("/api/research", json={"query": "新问题", "mode": "simple"}).json()["run_id"]
         _wait_done(client, run_id)
@@ -60,18 +62,15 @@ def test_new_research_is_recorded_before_it_starts(isolated_web, monkeypatch, da
 
 
 def test_database_down_starts_nothing(isolated_web, monkeypatch, database):
-    store, registry = isolated_web
+    store, _registry = isolated_web
     _install_boundaries(monkeypatch)
-    started = []
-    monkeypatch.setattr(registry, "start_simple_research", lambda *a, **k: started.append(1))
 
-    def down(*_args):
+    def down(*_args, **_kwargs):
         raise Unavailable("数据库暂时不可用，请稍后再试")
 
     monkeypatch.setattr(run_records, "reserve_new_run", down)
     response = TestClient(web.app).post("/api/research", json={"query": "新问题", "mode": "simple"})
     assert response.status_code == 503
-    assert started == []
     assert store.list_runs() == []
 
 
@@ -284,10 +283,10 @@ def _cancel_during_reservation(monkeypatch, name, start_owned):
     entered, gate = threading.Event(), threading.Event()
     real = getattr(run_records, name)
 
-    def slow(*args):
+    def slow(*args, **kwargs):
         entered.set()
         assert gate.wait(5)
-        return real(*args)
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(run_records, name, slow)
     started = []
@@ -356,10 +355,10 @@ def test_shutdown_waits_for_cancelled_reservation_cleanup(monkeypatch, database,
     entered, gate = threading.Event(), threading.Event()
     real = run_records.reserve_new_run
 
-    def slow(*args):
+    def slow(*args, **kwargs):
         entered.set()
         assert gate.wait(5)
-        return real(*args)
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(run_records, "reserve_new_run", slow)
     started = []

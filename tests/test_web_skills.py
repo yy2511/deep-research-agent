@@ -34,19 +34,18 @@ def test_edit_enable_prepare_and_planning_snapshot(client, monkeypatch):
     assert c.post('/api/brief', json={'query':'Which?', 'skill_selection':'bad'}).status_code == 400
 
 
-def test_research_receives_prepared_bundle(client, monkeypatch):
+def test_research_receives_prepared_bundle(client, tmp_path, monkeypatch):
+    from dra.runstore import RunStore
+
     c, repo = client
+    store = RunStore(tmp_path / 'runs-bundle')
+    monkeypatch.setattr(web.app.state, 'store', store)
     repo.save('compare', TEXT, {})
     repo.set_enabled(['compare'])
     bundle = repo.prepare(['compare'])
-    seen = []
-    def start(query, **kwargs):
-        seen.append(kwargs['config'].skill_bundle)
-        return 'test-skills'
-    monkeypatch.setattr(web.app.state.registry, 'start_simple_research', start)
     response = c.post('/api/research', json={'query':'Which?', 'mode':'simple','skill_selection':bundle['id']})
-    assert response.status_code == 200
-    assert seen == [bundle]
+    assert response.status_code == 202
+    assert store.get_meta(response.json()['run_id'])['resolved_config']['skill_bundle'] == bundle
 
 
 def test_api_rejects_bad_skill_and_retains_previous(client):
@@ -57,12 +56,13 @@ def test_api_rejects_bad_skill_and_retains_previous(client):
     assert repo.list()['skills'][0]['text'] == TEXT
 
 
-def test_http_run_followup_and_history_keep_same_version(client, tmp_path, monkeypatch):
+def test_http_run_followup_and_history_keep_same_version(client, tmp_path, monkeypatch, database):
+    import threading
     from dra import research, runtime_config
     from dra.runstore import RunStore
+    from dra.worker.service import Worker, WorkerSettings
     from test_web_research_e2e import _wait_done
     from test_simple_research import _turn
-    import time
     c, repo = client
     store = RunStore(tmp_path / 'runs')
     registry = run_service.RunRegistry(store)
@@ -80,24 +80,28 @@ def test_http_run_followup_and_history_keep_same_version(client, tmp_path, monke
     def run(*args, **kwargs):
         return original(*args, model_call=model, **kwargs)
     monkeypatch.setattr(research, 'run_minimal_research', run)
-    res = c.post('/api/research', json={'query':'Compare', 'mode':'simple', 'skill_selection':identity})
-    assert res.status_code == 200, res.text
-    parent = res.json()['run_id']
-    assert _wait_done(c, parent)['meta']['status'] in {'done', 'partial'}
-    deadline = time.monotonic() + 2
-    while registry.runs[parent].busy and time.monotonic() < deadline:
-        time.sleep(.01)
-    before = c.get(f'/api/runs/{parent}/skills').json()
-    assert before['loaded'][0]['agent_id'] == 'lead'
-    repo.save('compare', TEXT.replace('Compare costs', 'NEW costs'), {})
-    repo.set_enabled([])
-    result = c.post(f'/api/research/{parent}/followup', json={'request_id':'skills-next','text':'继续比较'})
-    assert result.status_code == 202, result.text
-    child = result.json()['run_id']
-    assert _wait_done(c, child)['meta']['status'] in {'done', 'partial'}
-    assert c.get(f'/api/runs/{child}/skills').json()['catalog'] == before['catalog']
-    assert c.get(f'/api/runs/{parent}/skills').json() == before
-    assert c.get(f'/api/runs/{child}/simple').json()['sources'] == []
+    worker = Worker(database, store, WorkerSettings(concurrency=1, heartbeat_interval=0.05))
+    wt = threading.Thread(target=worker.run, daemon=True)
+    wt.start()
+    try:
+        res = c.post('/api/research', json={'query':'Compare', 'mode':'simple', 'skill_selection':identity})
+        assert res.status_code == 202, res.text
+        parent = res.json()['run_id']
+        assert _wait_done(c, parent)['meta']['status'] in {'done', 'partial'}
+        before = c.get(f'/api/runs/{parent}/skills').json()
+        assert before['loaded'][0]['agent_id'] == 'lead'
+        repo.save('compare', TEXT.replace('Compare costs', 'NEW costs'), {})
+        repo.set_enabled([])
+        result = c.post(f'/api/research/{parent}/followup', json={'request_id':'skills-next','text':'继续比较'})
+        assert result.status_code == 202, result.text
+        child = result.json()['run_id']
+        assert _wait_done(c, child)['meta']['status'] in {'done', 'partial'}
+        assert c.get(f'/api/runs/{child}/skills').json()['catalog'] == before['catalog']
+        assert c.get(f'/api/runs/{parent}/skills').json() == before
+        assert c.get(f'/api/runs/{child}/simple').json()['sources'] == []
+    finally:
+        worker.request_stop()
+        wt.join(timeout=5)
 
 
 @pytest.mark.parametrize(('name', 'reference'), [
@@ -105,11 +109,13 @@ def test_http_run_followup_and_history_keep_same_version(client, tmp_path, monke
     ('finite-set-screening', 'references/coverage.md'),
     ('as-of-version', 'references/version-check.md'),
 ])
-def test_builtin_method_autoload_through_http_preserves_prefix(tmp_path, monkeypatch, name, reference):
+def test_builtin_method_autoload_through_http_preserves_prefix(tmp_path, monkeypatch, database, name, reference):
     import json
+    import threading
     from copy import deepcopy
     from dra import research, runtime_config
     from dra.runstore import RunStore
+    from dra.worker.service import Worker, WorkerSettings
     from test_simple_research import _turn
     from test_web_research_e2e import _wait_done
 
@@ -151,25 +157,32 @@ def test_builtin_method_autoload_through_http_preserves_prefix(tmp_path, monkeyp
         return original(*args, model_call=model, **kwargs)
 
     monkeypatch.setattr(research, 'run_minimal_research', run)
-    with TestClient(web.app) as c:
-        available = c.get('/api/skills').json()['skills']
-        expected = {'structured-data-research', 'finite-set-screening', 'as-of-version',
-                    'option-comparison', 'paper-review'}
-        assert {s['name'] for s in available if s['enabled']} == expected
-        prepared = c.post('/api/skills/prepare', json={'selected': []})
-        assert prepared.status_code == 200, prepared.text
-        identity = prepared.json()['skill_selection']
-        bundle = repo.resolve(identity)
-        catalog.update(bundle['skills'])
-        assert bundle['selected'] == []
-        response = c.post('/api/research', json={'query': '按题目要求研究并给出结论。',
-                                              'mode': 'simple', 'skill_selection': identity})
-        assert response.status_code == 200, response.text
-        run_id = response.json()['run_id']
-        assert _wait_done(c, run_id)['meta']['status'] in {'done', 'partial'}
-        snapshot = c.get(f'/api/runs/{run_id}/skills').json()
-        assert snapshot['catalog'] == bundle
-        assert [(s['name'], s['path'], s['agent_id'], s['source']) for s in snapshot['loaded']] == [
-            (name, None, 'lead', 'automatic'), (name, reference, 'lead', 'automatic')]
-        assert c.get(f'/api/runs/{run_id}/simple').json()['sources'] == []
+    worker = Worker(database, store, WorkerSettings(concurrency=1, heartbeat_interval=0.05))
+    wt = threading.Thread(target=worker.run, daemon=True)
+    wt.start()
+    try:
+        with TestClient(web.app) as c:
+            available = c.get('/api/skills').json()['skills']
+            expected = {'structured-data-research', 'finite-set-screening', 'as-of-version',
+                        'option-comparison', 'paper-review'}
+            assert {s['name'] for s in available if s['enabled']} == expected
+            prepared = c.post('/api/skills/prepare', json={'selected': []})
+            assert prepared.status_code == 200, prepared.text
+            identity = prepared.json()['skill_selection']
+            bundle = repo.resolve(identity)
+            catalog.update(bundle['skills'])
+            assert bundle['selected'] == []
+            response = c.post('/api/research', json={'query': '按题目要求研究并给出结论。',
+                                                  'mode': 'simple', 'skill_selection': identity})
+            assert response.status_code == 202, response.text
+            run_id = response.json()['run_id']
+            assert _wait_done(c, run_id)['meta']['status'] in {'done', 'partial'}
+            snapshot = c.get(f'/api/runs/{run_id}/skills').json()
+            assert snapshot['catalog'] == bundle
+            assert [(s['name'], s['path'], s['agent_id'], s['source']) for s in snapshot['loaded']] == [
+                (name, None, 'lead', 'automatic'), (name, reference, 'lead', 'automatic')]
+            assert c.get(f'/api/runs/{run_id}/simple').json()['sources'] == []
+    finally:
+        worker.request_stop()
+        wt.join(timeout=5)
     assert len(seen) == 3

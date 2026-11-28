@@ -34,7 +34,7 @@ def test_user_personal_limit_does_not_consume_guest_pool(world):
     client, user = world["member"]("member@example.com")
     policy(world["db"], user, 2)
     _set_trial(global_daily_runs=0)
-    assert [_research(client).status_code for _ in range(3)] == [200, 200, 429]
+    assert [_research(client).status_code for _ in range(3)] == [202, 202, 429]
     assert count(world["db"], f"user:{user.id}") == 2
     assert count(world["db"], "guests") == 0
     state = quotas.status(world["db"], user)
@@ -54,18 +54,18 @@ def test_user_zero_runs_does_not_block_independent_planning_quota(world):
 def test_policy_increase_and_decrease_preserve_usage(world):
     client, user = world["member"]("member@example.com")
     policy(world["db"], user, 3)
-    assert _research(client).status_code == 200
+    assert _research(client).status_code == 202
     policy(world["db"], user, 0)
     assert _research(client).status_code == 429
     policy(world["db"], user, 2)
-    assert _research(client).status_code == 200
+    assert _research(client).status_code == 202
     assert _research(client).status_code == 429
     assert count(world["db"], f"user:{user.id}") == 2
 
 
 def test_admin_unlimited_usage_is_counted_without_trial_pool(world):
     client, user = world["member"]("admin@example.com", "admin")
-    assert _research(client).status_code == 200
+    assert _research(client).status_code == 202
     assert _brief(client).status_code == 200
     assert count(world["db"], f"user:{user.id}") == 1
     assert count(world["db"], f"user:{user.id}", "brief") == 1
@@ -158,13 +158,13 @@ def test_personal_quota_uses_governed_timezone_and_resets(world, monkeypatch):
     policy(world["db"], user, 1)
     with world["db"].session() as session:
         session.get(PlatformGovernance, 1).quota_timezone = "UTC"
-    assert _research(client).status_code == 200
+    assert _research(client).status_code == 202
     assert _research(client).status_code == 429
     before = quotas.status(world["db"], user)
     assert before["timezone"] == "UTC" and before["resets_at"].endswith("+00:00")
     tomorrow = trial.utcnow() + timedelta(days=1)
     monkeypatch.setattr(trial, "utcnow", lambda: tomorrow)
-    assert _research(client).status_code == 200
+    assert _research(client).status_code == 202
 
 
 def test_two_threads_racing_last_personal_slot(world):

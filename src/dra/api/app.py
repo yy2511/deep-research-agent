@@ -38,6 +38,7 @@ from dra.api.routers import (
     user_management,
     skills,
 )
+from dra.api.services.event_hub import EventHub
 from dra.api.services.runs import RunRegistry, drain_pending_cleanups
 from dra.db import Database, DatabaseConfigError, DatabaseNotReady
 from dra.paths import PLANS_DIR, RUNS_DIR
@@ -48,17 +49,18 @@ _WEB_DIST = _ROOT / "web" / "dist"
 
 app = FastAPI(title="DRA 研究工作台")
 
-# 启动时创建一次；接口通过 dra.api.deps 的 get_store / get_plan_store / get_registry 取用。
+# 启动时创建一次；接口通过 dra.api.deps 的 get_store / get_plan_store / get_registry / get_event_hub 取用。
 app.state.store = RunStore(RUNS_DIR)
 app.state.plan_store = PlanAttemptStore(PLANS_DIR)
 app.state.registry = RunRegistry(app.state.store)
+app.state.event_hub = EventHub()
 # 数据库在启动时按 DRA_DATABASE_URL 创建（ADR 0006）；测试预先放入自己的库，启动时沿用。
 app.state.db = None
 
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    """检查数据库，扫描中断运行和孤儿容器，管理会话容器池，退出时清理执行资源。"""
+    """检查数据库并启动跨进程进度事件监听（EventHub），退出时清理监听与挂起的占位补偿。"""
     owns_db = _app.state.db is None
     try:
         if owns_db:
@@ -72,28 +74,20 @@ async def _lifespan(_app: FastAPI):
             _app.state.db = None
         raise
     _app.state.registry.loop = asyncio.get_running_loop()
-    n = _app.state.store.mark_orphans()
-    if n:
-        print(f"⚠️ 启动扫描：{n} 个 running 孤儿 run 标记 failed（server restart）")
-    from dra.execution import ExecutionConfig, reap_orphans
-    from dra.execution_pool import get_pool, shutdown_pools
-    execution_config = ExecutionConfig.from_env()
-    if execution_config.enabled:
-        try:
-            await asyncio.to_thread(reap_orphans, _app.state.store.root, execution_config)
-            get_pool(_app.state.store.root,execution_config)
-        except Exception:
-            print("执行工作区清理失败：已暂停新执行，普通研究仍可用")
+    if getattr(_app.state, "event_hub", None) is None:
+        _app.state.event_hub = EventHub()
+    await asyncio.to_thread(_app.state.event_hub.start, _app.state.db)
     try:
         yield
     finally:
         for handle in _app.state.registry.runs.values():
-            if handle.cancel_event is not None: handle.cancel_event.set()
+            if handle.cancel_event is not None:
+                handle.cancel_event.set()
+        if getattr(_app.state, "event_hub", None) is not None:
+            await asyncio.to_thread(_app.state.event_hub.stop)
+        from dra.execution_pool import shutdown_pools
         try:
-            # 设置页可在运行期间开关执行，池可能在启动后才创建；按实际存在的池清理，没有池时不访问 Docker。
             await asyncio.to_thread(shutdown_pools, _app.state.store.root)
-            if execution_config.enabled:
-                await asyncio.to_thread(reap_orphans, _app.state.store.root, execution_config)
         except Exception:
             print("执行工作区清理未确认，将在下次启动重试")
         # 释放数据库之前，等被取消请求的占位撤销做完（services/runs.drain_pending_cleanups）。

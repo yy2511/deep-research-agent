@@ -63,6 +63,14 @@ class EnqueueResult:
     access: quotas.Access
     created: bool
 
+    @property
+    def role(self) -> str:
+        return self.access.role
+
+    @property
+    def trial(self):
+        return self.access.trial
+
 
 @dataclass(frozen=True)
 class FollowupEnqueueResult:
@@ -163,6 +171,8 @@ def enqueue_new_task(
     idempotency_key: str | None = None,
     fingerprint: str | None = None,
     config_snapshot: str | None = None,
+    snapshot_factory: Callable[[quotas.Access], str | None] | None = None,
+    on_created: Callable[[EnqueueResult, datetime], None] | None = None,
     check_guest_active: bool = True,
     now: datetime | None = None,
 ) -> EnqueueResult:
@@ -201,6 +211,7 @@ def enqueue_new_task(
         if check_guest_active and access.role == "guest":
             _ensure_guest_has_no_active_task(session, user_id)
 
+        effective_snapshot = snapshot_factory(access) if snapshot_factory is not None else config_snapshot
         access = quotas.reserve_in_session(session, user_id, quotas.RUN, f"run:{run_id}", now=now)
         session.add(Conversation(id=run_id, user_id=user_id, created_at=ts))
         task = ResearchTask(
@@ -211,7 +222,7 @@ def enqueue_new_task(
             status="queued",
             idempotency_key=scoped_key,
             request_fingerprint=fp,
-            config_snapshot=config_snapshot,
+            config_snapshot=effective_snapshot,
             current_run_id=run_id,
             created_at=ts,
             updated_at=ts,
@@ -230,9 +241,7 @@ def enqueue_new_task(
         )
         session.add(attempt)
         session.flush()
-        if config_snapshot is not None:
-            notify(session, "dra_tasks", "queued")
-        return EnqueueResult(
+        result = EnqueueResult(
             task_id=task.id,
             attempt_id=attempt.id,
             run_id=run_id,
@@ -242,6 +251,11 @@ def enqueue_new_task(
             access=access,
             created=True,
         )
+        if on_created is not None:
+            on_created(result, ts)
+        if effective_snapshot is not None:
+            notify(session, "dra_tasks", "queued")
+        return result
 
 
 def enqueue_followup_task(
@@ -254,7 +268,10 @@ def enqueue_followup_task(
     request_id: str | None = None,
     fingerprint: str | None = None,
     config_snapshot: str | None = None,
+    snapshot_factory: Callable[[quotas.Access, set[str]], str | None] | None = None,
+    on_created: Callable[[FollowupEnqueueResult, datetime], None] | None = None,
     check_parent_finished: bool = False,
+    parent_meta_unfinished: bool = False,
     check_guest_active: bool = True,
     counted_loader=None,
     now: datetime | None = None,
@@ -322,13 +339,18 @@ def enqueue_followup_task(
         ).first()
         if latest_task is None or latest_task.current_run_id != parent_run_id:
             raise Conflict("研究已有新一轮，请回到最新一轮继续")
-        if check_parent_finished and latest_task.status in ACTIVE_TASK_STATUSES:
-            raise Conflict("上一轮仍在排队或运行中，请结束后继续追问")
+        if check_parent_finished:
+            is_legacy_parent = latest_task.config_snapshot is None and latest_task.status == "queued"
+            if (not is_legacy_parent and latest_task.status in ACTIVE_TASK_STATUSES) or parent_meta_unfinished:
+                raise Conflict("上一轮仍在排队或运行中，请结束后继续追问")
 
+        counted = load_counted(session, conversation_id)
+        effective_snapshot = (
+            snapshot_factory(access, counted) if snapshot_factory is not None else config_snapshot
+        )
         if check_guest_active and access.role == "guest":
             _ensure_guest_has_no_active_task(session, user_id)
 
-        counted = load_counted(session, conversation_id)
         access = quotas.reserve_in_session(session, user_id, quotas.RUN, f"run:{run_id}", now=now)
         next_turn = latest_task.turn_index + 1
         task = ResearchTask(
@@ -339,7 +361,7 @@ def enqueue_followup_task(
             status="queued",
             idempotency_key=scoped_key,
             request_fingerprint=fp,
-            config_snapshot=config_snapshot,
+            config_snapshot=effective_snapshot,
             current_run_id=run_id,
             created_at=ts,
             updated_at=ts,
@@ -358,9 +380,7 @@ def enqueue_followup_task(
         )
         session.add(attempt)
         session.flush()
-        if config_snapshot is not None:
-            notify(session, "dra_tasks", "queued")
-        return FollowupEnqueueResult(
+        result = FollowupEnqueueResult(
             task_id=task.id,
             attempt_id=attempt.id,
             run_id=run_id,
@@ -372,6 +392,11 @@ def enqueue_followup_task(
             access=access,
             created=True,
         )
+        if on_created is not None:
+            on_created(result, ts)
+        if effective_snapshot is not None:
+            notify(session, "dra_tasks", "queued")
+        return result
 
 
 def _select_claimable_task(session, *, require_snapshot: bool, non_guest_only: bool = False) -> ResearchTask | None:
@@ -522,7 +547,13 @@ def lock_task_attempt(session, run_id: str, *, skip_locked: bool = False):
     return task, attempt
 
 
-def cancel_task(db: Database, run_id: str, *, now: datetime | None = None) -> CancelResult:
+def cancel_task(
+    db: Database,
+    run_id: str,
+    *,
+    persist_cancelled: Callable[[], None] | None = None,
+    now: datetime | None = None,
+) -> CancelResult:
     """请求取消：queued 直接变为 cancelled 并原路退回次数；running 变为 cancelling 等待引擎安全退出。"""
     ts = _now(now)
     with database_errors(), db.session() as session:
@@ -533,6 +564,7 @@ def cancel_task(db: Database, run_id: str, *, now: datetime | None = None) -> Ca
 
         if attempt.status == "queued":
             attempt.status = "cancelled"
+            attempt.delivery_status = "cancelled"
             attempt.finished_at = ts
             attempt.input_state = "closed"
             _close_queued_messages(session, attempt.id, "排队期间已取消")
@@ -541,7 +573,9 @@ def cancel_task(db: Database, run_id: str, *, now: datetime | None = None) -> Ca
                 task.cancel_requested_at = ts
                 task.updated_at = ts
             refunded = quotas.refund_in_session(session, f"run:{run_id}")
-            if task.config_snapshot is not None:
+            if persist_cancelled is not None:
+                persist_cancelled()
+            if task is not None and task.config_snapshot is not None:
                 notify(session, "dra_events", f"{run_id}:{attempt.last_event_seq}")
             return CancelResult(run_id=run_id, status="cancelled", refunded=refunded)
 
@@ -773,6 +807,8 @@ def retry_task(
     new_run_id: str,
     *,
     idempotency_key: str,
+    fallback_snapshot: str | None = None,
+    on_created: Callable[[RetryResult, ResearchTask, datetime], None] | None = None,
     check_guest_active: bool = True,
     now: datetime | None = None,
 ) -> RetryResult:
@@ -844,6 +880,8 @@ def retry_task(
             raise Conflict("该尝试已有新的重试记录，请刷新查看最新状态")
         if target_attempt.status not in ("interrupted", "failed"):
             raise Conflict("只有已中断或失败的研究才能重新执行")
+        if task.config_snapshot is None and fallback_snapshot is not None:
+            task.config_snapshot = fallback_snapshot
         if task.config_snapshot is None:
             raise Conflict("该历史记录早于后台队列版本，缺少执行快照，请直接新建研究")
 
@@ -880,9 +918,7 @@ def retry_task(
         task.status = "queued"
         task.cancel_requested_at = None
         task.updated_at = ts
-        notify(session, "dra_tasks", "queued")
-
-        return RetryResult(
+        result = RetryResult(
             task_id=task.id,
             attempt_id=new_attempt.id,
             run_id=new_run_id,
@@ -892,3 +928,23 @@ def retry_task(
             quota_charged=quota_charged,
             created=True,
         )
+        if on_created is not None:
+            on_created(result, task, ts)
+        notify(session, "dra_tasks", "queued")
+        return result
+
+
+def queue_counts(db: Database) -> dict[str, int]:
+    """统计当前待领排队数（queued）与正在运行/取消中的活跃任务数（active）。"""
+    with database_errors(), db.session() as session:
+        queued = session.scalar(
+            select(func.count())
+            .select_from(ResearchTask)
+            .where(ResearchTask.status == "queued", ResearchTask.config_snapshot.is_not(None))
+        ) or 0
+        active = session.scalar(
+            select(func.count())
+            .select_from(ResearchTask)
+            .where(ResearchTask.status.in_(("running", "cancelling")))
+        ) or 0
+        return {"queued_runs": int(queued), "active_runs": int(active)}
