@@ -30,6 +30,7 @@ IMAGE_PATTERN = re.compile(
 )
 DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 SYSTEMD_STATE = {"kind": "systemd"}
+REQUIRED_SERVICES = ("web", "worker")
 
 
 class ReleaseError(RuntimeError):
@@ -45,6 +46,8 @@ class Settings:
     runtime_uid: int = 1000
     runtime_gid: int = 1000
     max_active_runs: int = 1
+    worker_concurrency: int = 2
+    worker_shutdown_grace: int = 120
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -58,7 +61,15 @@ class Settings:
             runtime_uid=int(os.environ.get("DRA_RUNTIME_UID", "1000")),
             runtime_gid=int(os.environ.get("DRA_RUNTIME_GID", "1000")),
             max_active_runs=int(os.environ.get("DRA_MAX_ACTIVE_RUNS", "1")),
+            worker_concurrency=int(os.environ.get("DRA_WORKER_CONCURRENCY", "2")),
+            worker_shutdown_grace=int(
+                os.environ.get("DRA_WORKER_SHUTDOWN_GRACE_S", "120")
+            ),
         )
+
+    @property
+    def stop_timeout_seconds(self) -> int:
+        return max(30, self.worker_shutdown_grace + 5)
 
     @property
     def runtime_dir(self) -> Path:
@@ -121,6 +132,10 @@ def validate_coordinates(tag: str, digest: str) -> tuple[str, str]:
 
 
 def release_env_text(settings: Settings, image_ref: str) -> str:
+    if settings.worker_concurrency < 1:
+        raise ReleaseError("DRA_WORKER_CONCURRENCY must be at least 1")
+    if settings.worker_shutdown_grace < 0:
+        raise ReleaseError("DRA_WORKER_SHUTDOWN_GRACE_S must be non-negative")
     values = {
         "DRA_APP_ENV_FILE": str(settings.app_env_file),
         "DRA_HOST_DATA_DIR": str(settings.data_dir),
@@ -130,6 +145,8 @@ def release_env_text(settings: Settings, image_ref: str) -> str:
         "DRA_RUNTIME_HOME": "/tmp",
         "DRA_RUNTIME_UID": str(settings.runtime_uid),
         "DRA_WEB_PORT": "8765",
+        "DRA_WORKER_CONCURRENCY": str(settings.worker_concurrency),
+        "DRA_WORKER_SHUTDOWN_GRACE_S": str(settings.worker_shutdown_grace),
     }
     return "".join(f"{key}={values[key]}\n" for key in sorted(values))
 
@@ -299,6 +316,107 @@ def migrate(settings: Settings, revision: str) -> None:
     _run(compose + ["run", "--rm", "--no-deps", "web", "python", "-m", "dra.admin", "migrate"])
 
 
+def _inspect_service(project_name: str, service: str) -> dict[str, Any] | None:
+    result = _run(
+        [
+            "docker",
+            "ps",
+            "--all",
+            "--quiet",
+            "--filter",
+            f"label=com.docker.compose.project={project_name}",
+            "--filter",
+            f"label=com.docker.compose.service={service}",
+        ],
+        capture_output=True,
+    )
+    container_ids = [
+        line.strip() for line in result.stdout.splitlines() if line.strip()
+    ]
+    if not container_ids:
+        return None
+    inspect_result = _run(
+        ["docker", "inspect", *container_ids],
+        capture_output=True,
+    )
+    try:
+        containers = json.loads(inspect_result.stdout)
+    except json.JSONDecodeError as error:
+        raise ReleaseError(f"docker returned invalid metadata for {service}") from error
+    if not isinstance(containers, list) or not containers:
+        raise ReleaseError(f"docker returned empty metadata for {service}")
+    if len(containers) > 1:
+        raise ReleaseError(
+            f"expected 1 {service} container in {project_name}, found {len(containers)}"
+        )
+    container = containers[0]
+    state = container.get("State") or {}
+    health = (state.get("Health") or {}).get("Status")
+    return {
+        "health": health,
+        "id": str(container.get("Id") or ""),
+        "oom_killed": bool(state.get("OOMKilled")),
+        "restart_count": int(container.get("RestartCount") or 0),
+        "running": bool(state.get("Running")),
+        "status": str(state.get("Status") or "unknown"),
+    }
+
+
+def _capture_restart_baselines(project_name: str) -> dict[str, dict[str, int]]:
+    baselines: dict[str, dict[str, int]] = {}
+    for service in REQUIRED_SERVICES:
+        info = _inspect_service(project_name, service)
+        if info is not None and info["id"]:
+            baselines[service] = {info["id"]: info["restart_count"]}
+    return baselines
+
+
+def _assert_services_healthy(
+    project_name: str,
+    *,
+    baseline_restarts: dict[str, dict[str, int]] | None = None,
+) -> None:
+    for service in REQUIRED_SERVICES:
+        info = _inspect_service(project_name, service)
+        if info is None:
+            raise ReleaseError(f"{service} container is missing in {project_name}")
+        if info["oom_killed"]:
+            raise ReleaseError(f"{service} container was OOMKilled")
+        if info["status"] != "running" or not info["running"]:
+            raise ReleaseError(
+                f"{service} container is not running (status={info['status']})"
+            )
+        if service == "web" and info["health"] not in (None, "healthy"):
+            raise ReleaseError(
+                f"web container is not healthy (health={info['health']})"
+            )
+        expected_restarts = (
+            (baseline_restarts or {}).get(service, {}).get(info["id"], 0)
+        )
+        if info["restart_count"] > expected_restarts:
+            raise ReleaseError(
+                f"{service} container restart count increased "
+                f"({expected_restarts} -> {info['restart_count']})"
+            )
+
+
+def _project_services_status(project_name: str) -> dict[str, dict[str, Any] | None]:
+    summary: dict[str, dict[str, Any] | None] = {}
+    for service in REQUIRED_SERVICES:
+        info = _inspect_service(project_name, service)
+        if info is None:
+            summary[service] = None
+        else:
+            summary[service] = {
+                "health": info["health"],
+                "oom_killed": info["oom_killed"],
+                "restart_count": info["restart_count"],
+                "running": info["running"],
+                "status": info["status"],
+            }
+    return summary
+
+
 def verify(settings: Settings, revision: str) -> None:
     _validate_layout(settings)
     record = _load_release(settings, revision)
@@ -329,9 +447,13 @@ def verify(settings: Settings, revision: str) -> None:
             raise ReleaseError("canary health endpoint did not return 200")
         if _url_status(f"http://127.0.0.1:{settings.canary_port}/") != 200:
             raise ReleaseError("canary home page did not return 200")
+        _assert_services_healthy(settings.canary_project)
     finally:
         if attempted:
-            _run(compose + ["down", "--timeout", "10"], env=command_env)
+            _run(
+                compose + ["down", "--timeout", str(settings.stop_timeout_seconds)],
+                env=command_env,
+            )
 
     record["verified_at"] = datetime.now(UTC).isoformat()
     _write_json(_release_record_path(settings, revision), record)
@@ -386,6 +508,7 @@ def _start_release(settings: Settings, revision: str) -> None:
         raise ReleaseError(f"release {revision} has not passed canary verification")
     env_file = _release_env_path(settings, revision)
     compose = _compose_command(settings, env_file)
+    baseline_restarts = _capture_restart_baselines(settings.project_name)
     _run(
         compose
         + [
@@ -400,11 +523,17 @@ def _start_release(settings: Settings, revision: str) -> None:
         ]
     )
     _wait_for_http_200("http://127.0.0.1:8765/healthz", timeout=10)
+    _assert_services_healthy(
+        settings.project_name, baseline_restarts=baseline_restarts
+    )
 
 
 def _stop_release(settings: Settings, revision: str) -> None:
     env_file = _release_env_path(settings, revision)
-    _run(_compose_command(settings, env_file) + ["down", "--timeout", "30"])
+    _run(
+        _compose_command(settings, env_file)
+        + ["down", "--timeout", str(settings.stop_timeout_seconds)]
+    )
 
 
 def _start_systemd() -> None:
@@ -503,11 +632,17 @@ def rollback(settings: Settings) -> None:
 
 
 def status(settings: Settings) -> None:
+    compose_running = _compose_running(settings)
     value: dict[str, Any] = {
         "active_record": None,
-        "compose_running": _compose_running(settings),
+        "compose_running": compose_running,
         "pending": None,
         "previous_record": None,
+        "services": (
+            _project_services_status(settings.project_name)
+            if compose_running
+            else {}
+        ),
         "systemd_active": _systemd_active(),
     }
     for key, path in (

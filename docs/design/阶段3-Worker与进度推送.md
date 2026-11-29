@@ -404,3 +404,9 @@ LIMIT 1;
 - `planOpen`、侧边栏与轮次切换统一将 `queued / running / cancelling` 视为活跃运行接入实时 SSE 流；`queued` 期间展示“排队中 · 前方任务完成后自动开始”、提供“取消排队”按钮（提示退回额度）并隐藏运行期补充消息输入框；`cancelling` 禁用按钮并显示停止中状态。
 - `interrupted` 终态展示独立醒目提示卡片（保留证据查看入口），最新一轮按 `free_retry_available` 区分显示“免费重新执行”与“重新执行（消耗 1 次今日额度）”；`failed` 可重试轮次同步提供重新执行入口，存在多次尝试（`attempts.length > 1`）时支持切换回看历史尝试。
 - `openStream` 记录已收到的最大事件 `seq`，意外断流自动重连时携带 `?after_seq=<lastSeq>`，并对不带 `ts` 的合成控制帧做安全时间兜底，从排队进入真实执行时重置研究计时起点。
+
+### 第 5 步（3-5）：生产 Compose、受控发布脚本与 CI 冒烟升级（#92）
+
+- `deploy/compose.production.yaml` 与本地 `compose.yaml` 新增同镜像 `worker` 服务（`command: ["python", "-m", "dra.worker"]`），不发布任何端口，显式禁用继承自 `Dockerfile` 的 8765 HTTP `healthcheck`，共享 `/data` 与 `database` 网络，默认 `DRA_WORKER_CONCURRENCY=2`、`DRA_WORKER_SHUTDOWN_GRACE_S=120`、`stop_grace_period: 125s`（覆盖 120s 排空 + 3s 清理及余量）。
+- `deploy/container_release.py` 在 release `.env` 中记录 `DRA_WORKER_CONCURRENCY` 与 `DRA_WORKER_SHUTDOWN_GRACE_S`；`verify` 与 `_start_release`（`activate` / `rollback`）同时校验 `web`（`healthy`）与 `worker`（`running`、`RestartCount` 未增长、`OOMKilled == false`），不达标时拒绝验证或自动回滚；`down --timeout` 对齐 `max(30, DRA_WORKER_SHUTDOWN_GRACE_S + 5)`（默认 `125s`）；`status` 输出 `services.web` 与 `services.worker` 状态摘要。
+- `.github/workflows/container-image.yml` 镜像冒烟步骤同时启动 `web` 与 `worker` 容器，核验 `/healthz` 队列字段、PostgreSQL `LISTEN dra_events` / `LISTEN dra_tasks` 实时连接、非 root `uid=999` 以及 `worker` 收到 `SIGTERM` 优雅退出码 `0`。线上服务器待本 PR 合并生成正式不可变镜像并经用户确认后执行受控切换。

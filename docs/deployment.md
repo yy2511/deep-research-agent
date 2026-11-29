@@ -10,12 +10,12 @@ GitHub Actions（yy2511/deep-research-agent，main 分支）
   → 构建并 smoke test linux/amd64 镜像
   → 私有 GHCR：sha-<完整 Git SHA>@sha256:<digest>
   → 人工 stage → migrate → verify → activate
-  → Docker Compose（127.0.0.1:8765）
+  → Docker Compose（web 127.0.0.1:8765 + 独立无端口 worker）
   → Caddy HTTPS + 应用账号登录
   → https://deepresearch.emberecho.de
 ```
 
-Caddy 是唯一公网入口，应用容器只绑定 loopback。应用账号负责登录、研究归属和管理员权限。未登录访问私人研究与设置接口返回 401，首页、健康检查与公开示例按各自接口合同开放。线上私域资料库由 Caddy 返回 503，镜像中也没有部署本地检索依赖和嵌入模型。
+Caddy 是唯一公网入口，`web` 容器只绑定 loopback，`worker` 容器使用同一不可变镜像运行 `python -m dra.worker` 且不发布任何端口。应用账号负责登录、研究归属和管理员权限。未登录访问私人研究与设置接口返回 401，首页、健康检查与公开示例按各自接口合同开放。线上私域资料库由 Caddy 返回 503，镜像中也没有部署本地检索依赖和嵌入模型。
 
 发布到 GHCR **不等于部署**。`main` 更新后生产不会自动拉取或重启，必须使用受控发布脚本切换。2026-08 的旧代码线保留在 `dag-v1` 分支，不再触发构建。
 
@@ -52,7 +52,7 @@ container/
 1. `uv sync --locked` 后运行 `uv run pytest`（每个测试用临时 SQLite），再用 `--run-postgres` 在 PostgreSQL 服务上把同一批测试跑一遍，然后构建执行沙箱镜像并跑真实 Docker 执行测试；
 2. `npm ci` 后运行 `npm test`、`npm run lint`、`npm run build`；
 3. 非 PR 事件构建 `linux/amd64` 镜像并发布完整 SHA tag；
-4. 从 GHCR 拉回镜像，在临时 Docker 网络里起一个 PostgreSQL，用镜像执行 `python -m dra.admin migrate`，再带 `DRA_DATABASE_URL` 启动，检查架构、`/healthz`、首页、非 root 用户、生产依赖；浏览器所需的 Node、Playwright MCP 和 Chromium 必须存在，npm、uv、`.env` 和前端源码不应存在；
+4. 从 GHCR 拉回镜像，在临时 Docker 网络里起一个 PostgreSQL，用镜像执行 `python -m dra.admin migrate`，再带 `DRA_DATABASE_URL` 同时启动 `web` 与 `worker`（`python -m dra.worker`）容器，检查架构、`/healthz`（含 `queued_runs` / `active_runs`）、首页、PostgreSQL `LISTEN dra_events` 与 `LISTEN dra_tasks` 实时监听连接、非 root 用户、`worker` 收到 `SIGTERM` 后退出码 `0` 及生产依赖；浏览器所需的 Node、Playwright MCP 和 Chromium 必须存在，npm、uv、`.env` 和前端源码不应存在；
 5. 全部通过后，`main` 分支的构建才把 `main` 便利 tag 指向同一 digest。
 
 服务器版本必须使用完整 `sha-<40 位 Git SHA>` tag 和 digest，不能使用会移动的便利 tag。服务器只保存 GHCR 只读凭据；Actions 使用任务级 `GITHUB_TOKEN` 发布。
@@ -89,12 +89,12 @@ sh /home/deploy/apps/deep-research-agent/container/postgres-backup.sh
 
 ## 生产发布与回滚
 
-发布前从成功的 Actions run 取得完整 tag 和 digest，然后在生产机执行：
+发布前若 `deploy/compose.production.yaml` 或 `deploy/container_release.py` 有更新，先同步到生产机的 `container/compose.yaml` 与 `container/container_release.py`。随后从成功的 Actions run 取得完整 tag 和 digest，在生产机执行：
 
 ```bash
 cd /home/deploy/apps/deep-research-agent/container
 
-DRA_MAX_ACTIVE_RUNS=2 ./container_release.py stage \
+DRA_WORKER_CONCURRENCY=2 ./container_release.py stage \
   ghcr.io/yy2511/deep-research-agent:sha-<40位Git-SHA> \
   sha256:<64位镜像摘要>
 
@@ -106,12 +106,12 @@ DRA_MAX_ACTIVE_RUNS=2 ./container_release.py stage \
 
 各阶段含义：
 
-- `stage`：校验不可变坐标、拉取镜像并记录 release；
+- `stage`：校验不可变坐标、拉取镜像并记录 release（默认写入 `DRA_WORKER_CONCURRENCY=2`、`DRA_WORKER_SHUTDOWN_GRACE_S=120`）；
 - `migrate` 使用 staged 镜像在一次性容器中执行数据库迁移，执行完退出。
-- `verify`：用独立 Compose project 在 `127.0.0.1:18766` 挂载真实 shared 数据，检查首页和 `/healthz`，随后无条件删除 canary；
-- `activate`：只接受已验证 release，记录 previous 后切换生产；失败时尝试恢复切换前状态；
-- `status`：显示 systemd、Compose、active、previous 和 pending；
-- `rollback`：只回到脚本记录的 previous，不猜测目录或 tag。
+- `verify`：用独立 Compose project 在 `127.0.0.1:18766` 挂载真实 shared 数据启动 `web` 与 `worker`，检查首页、`/healthz` 以及双容器存活（`running`、重启次数未增加、`OOMKilled == false`），随后无条件按优雅排空超时（默认 `125s`，空闲时秒级退出）删除 canary；
+- `activate`：只接受已验证 release，记录 previous 后切换生产并核验 `web` 与 `worker` 状态；任一服务崩溃、重启或 OOM 时自动停止新项目并恢复切换前状态；
+- `status`：显示 systemd、Compose、`services`（`web` 与 `worker` 运行摘要）、active、previous 和 pending；
+- `rollback`：只回到脚本记录的 previous，停旧容器时保留完整 Worker 优雅排空窗口（默认 `125s`），不猜测目录或 tag。
 
 ```bash
 ./container_release.py rollback
@@ -143,16 +143,16 @@ curl --fail http://127.0.0.1:8765/
 容器内 `GET /healthz` 只检查：
 
 - Web 进程可响应；
-- active run 计数可读取；
+- `queued_runs` 与 `active_runs` 队列计数可读取；
 - `data/runs/plans` 三个持久目录可创建并清理探针文件；
 - 数据库可连接（`SELECT 1`）。
 
-它不读取模型配置，也不调用 LLM、搜索或研究编排。容器内部正常返回 200，持久目录不可写或数据库连不上时返回 503。数据库缺失、不是 PostgreSQL 或迁移不是最新时，Web 进程直接拒绝启动。公开试用上线后，公网 `/healthz` 返回 200。
+它不读取模型配置，也不调用 LLM、搜索或研究编排。容器内部正常返回 200，持久目录不可写或数据库连不上时返回 503。数据库缺失、不是 PostgreSQL 或迁移不是最新时，Web 与 Worker 进程都直接拒绝启动。公开试用上线后，公网 `/healthz` 返回 200。
 
 一次生产切换至少核对：
 
 1. `container_release.py status` 无 pending，active revision 与目标 SHA 一致；
-2. Compose 容器为 `healthy` 且 restart count 未增加；
+2. `status.services` 中 `web` 为 `healthy`、`worker` 为 `running`，两者 `oom_killed` 均为 `false` 且 `restart_count` 未增加；
 3. loopback 首页和 `/healthz` 返回 200；
 4. 公网首页与 `/healthz` 返回 200，匿名访问 `/api/me` 与 `/api/runs` 返回 401，管理员登录后能查看自己的历史；
 5. `runtime_config.json`、历史 run 和 shared 文件在切换前后保持；

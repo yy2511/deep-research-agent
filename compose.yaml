@@ -44,3 +44,42 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  worker:
+    image: ${DRA_IMAGE:-dra-web:local}
+    command: ["python", "-m", "dra.worker"]
+
+    env_file:
+      - path: ${DRA_APP_ENV_FILE:-./.env}
+        required: true
+    user: "${DRA_RUNTIME_UID:-999}:${DRA_RUNTIME_GID:-999}"
+    environment:
+      DRA_DATA_DIR: /data
+      DRA_WORKER_CONCURRENCY: ${DRA_WORKER_CONCURRENCY:-2}
+      DRA_WORKER_SHUTDOWN_GRACE_S: ${DRA_WORKER_SHUTDOWN_GRACE_S:-120}
+      HOME: ${DRA_RUNTIME_HOME:-/home/dra}
+
+    volumes:
+      - type: bind
+        source: ${DRA_HOST_DATA_DIR:-./.docker-data}
+        target: /data
+        bind:
+          create_host_path: false
+
+    healthcheck:
+      # Worker 不监听 HTTP 端口，禁用继承自 Dockerfile 的 8765 健康检查。
+      disable: true
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 125s
+
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
