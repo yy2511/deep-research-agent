@@ -50,3 +50,44 @@ def test_reasoning_event_has_independent_identity_and_interruption():
     assert rows[-1]['complete'] is False
     assert rows[-1]['interrupted'] is True
     assert rows[-1]['call_id'] == 'budget-1'
+
+
+def test_mirrored_reasoning_fields_emit_once_while_preserving_assistant_message(monkeypatch):
+    client = FakeClient(FakeStream([
+        _chunk(reasoning_content='先查', reasoning='先查'),
+        _chunk(reasoning_content='近期面经', reasoning='近期面经'),
+        _chunk(content='开始检索'),
+        _chunk(finish_reason='stop'),
+    ]))
+    monkeypatch.setattr(llm, '_get_client', lambda *_: client)
+    thought, content = [], []
+    turn = llm.call_tools(
+        [],
+        tools=[],
+        on_chunk=content.append,
+        on_reasoning=lambda field, text: thought.append((field, text)),
+    )
+    assert thought == [('reasoning_content', '先查'), ('reasoning_content', '近期面经')]
+    assert content == ['开始检索']
+    assert turn.assistant_message['reasoning_content'] == '先查近期面经'
+    assert turn.assistant_message['reasoning'] == '先查近期面经'
+
+
+def test_single_or_distinct_reasoning_fields_are_not_dropped(monkeypatch):
+    client_only_r = FakeClient(FakeStream([
+        _chunk(reasoning='仅reasoning字段'),
+        _chunk(finish_reason='stop'),
+    ]))
+    monkeypatch.setattr(llm, '_get_client', lambda *_: client_only_r)
+    thought_r = []
+    llm.call_tools([], tools=[], on_chunk=lambda _: None, on_reasoning=lambda f, t: thought_r.append((f, t)))
+    assert thought_r == [('reasoning', '仅reasoning字段')]
+
+    client_distinct = FakeClient(FakeStream([
+        _chunk(reasoning_content='思考A', reasoning='思考B'),
+        _chunk(finish_reason='stop'),
+    ]))
+    monkeypatch.setattr(llm, '_get_client', lambda *_: client_distinct)
+    thought_both = []
+    llm.call_tools([], tools=[], on_chunk=lambda _: None, on_reasoning=lambda f, t: thought_both.append((f, t)))
+    assert thought_both == [('reasoning_content', '思考A'), ('reasoning', '思考B')]

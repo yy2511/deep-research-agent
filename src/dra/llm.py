@@ -1293,13 +1293,22 @@ def _stream_tool_turn(
             except Exception as exc:  # noqa: BLE001 — 但必须如实记录，不能装作没事
                 problems.append(f"增量回调失败：{type(exc).__name__}: {exc}")
         # 只显示供应商返回的纯文本；不透明结构仅原样回填协议。
+        # 兼容网关常在同一 chunk 把同一段思考同时镜像到 reasoning_content 与 reasoning：
+        # assistant_message 仍双字段原样保留供回填，但展示回调只触发一次避免双倍落盘和重复渲染。
+        rc_delta = getattr(delta, "reasoning_content", None)
+        r_delta = getattr(delta, "reasoning", None)
+        mirrored_reasoning = (
+            isinstance(rc_delta, str) and rc_delta != "" and rc_delta == r_delta
+        )
         for field in ("reasoning_content", "reasoning"):
             value = getattr(delta, field, None)
             if value is None or value == "":
                 continue
             if isinstance(value, str):
                 reasoning_text.setdefault(field, []).append(value)
-                if on_reasoning is not None:
+                if on_reasoning is not None and not (
+                    field == "reasoning" and mirrored_reasoning
+                ):
                     try:
                         on_reasoning(field, value)
                     except Exception as exc:

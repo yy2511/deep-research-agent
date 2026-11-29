@@ -6,7 +6,14 @@ export function owner(message:LeadMessage, view:RunView):string|undefined {
  return view.simple?.delegations?.find(d=>message.msgId.includes(`:${d.id}:`) || message.msgId.includes(`:${d.parentCallId}:${d.id}:`))?.id ?? 'unassigned';
 }
 export function processRows(view:RunView,agent?:string):ProcessRow[] {
- const messages=new Map((view.leadMessages??[]).map(m=>[m.msgId,m]));
+ const list=view.leadMessages??[];
+ const messages=new Map(list.map(m=>[m.msgId,m]));
+ const mirroredReasoning=new Set<string>();
+ for(const m of list) {
+  if(m.kind!=='reasoning'||!m.msgId.includes(':reasoning:reasoning:'))continue;
+  const twin=messages.get(m.msgId.replace(':reasoning:reasoning:',':reasoning:reasoning_content:'));
+  if(twin&&twin.kind==='reasoning'&&(twin.text===m.text||twin.text.startsWith(m.text)))mirroredReasoning.add(m.msgId);
+ }
  return view.timeline.flatMap((item):ProcessRow[]=>{
   if(item.t==='note' && item.card.kind==='context_compaction') {
    const data=item.card as unknown as Record<string,unknown>;
@@ -18,7 +25,7 @@ export function processRows(view:RunView,agent?:string):ProcessRow[] {
    return [{kind:'tool',key:item.key,at:item.atMs,call}];
   }
   if(item.t==='msg') {const message=messages.get(item.msgId);
-   if(!message || owner(message,view)!==agent) return [];
+   if(!message || mirroredReasoning.has(item.msgId) || owner(message,view)!==agent) return [];
    return [{kind:'message',key:item.msgId,at:item.atMs,message}];
   }
   return [];
