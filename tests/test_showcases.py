@@ -118,11 +118,17 @@ def test_expired_login_still_sees_showcases_but_is_sent_to_login_for_own_researc
 
 # ---- 谁能改 --------------------------------------------------------------------
 
-@pytest.mark.parametrize("action", ["followup", "messages", "cancel"])
+@pytest.mark.parametrize("action", ["followup", "retry", "messages", "cancel"])
 def test_nobody_else_can_change_a_showcase(world, action):
     _publish(world)
     url = f"/api/research/{world['showcase']}/{action}"
-    body = {"request_id": "r1", "text": "继续"} if action == "followup" else {"message_id": "m1", "text": "hi"}
+    body = (
+        {"request_id": "r1", "text": "继续"}
+        if action == "followup"
+        else {"idempotency_key": "k1"}
+        if action == "retry"
+        else {"message_id": "m1", "text": "hi"}
+    )
     assert world["anonymous"].post(url, json=body).status_code == 401
     assert world["bob_client"].post(url, json=body).status_code == 404
 

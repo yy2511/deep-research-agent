@@ -4,13 +4,36 @@ import os
 import signal
 import threading
 
+from dra import execution
 from dra.db import Database, DatabaseConfigError, DatabaseNotReady
-from dra.execution_pool import shutdown_pools
+from dra.execution_pool import get_pool, shutdown_pools
 from dra.paths import RUNS_DIR
 from dra.runstore import RunStore
 from dra.worker.service import Worker, WorkerSettings
 
 _SHUTDOWN_CLEANUP_TIMEOUT = 3
+
+
+def prepare_worker_execution(runs_root, log=None):
+    config = execution.ExecutionConfig.from_env()
+    if config.enabled:
+        try:
+            execution.reap_orphans(runs_root, config)
+            get_pool(runs_root, config)
+        except Exception:
+            if log is not None:
+                log.warning("执行工作区清理失败：已暂停新执行，普通研究仍可用")
+    return config
+
+
+def cleanup_worker_execution(runs_root, config: execution.ExecutionConfig, *, drained: bool, log=None) -> None:
+    try:
+        shutdown_pools(runs_root, wait_for_active=drained)
+        if drained and config.enabled:
+            execution.reap_orphans(runs_root, config)
+    except Exception:
+        if log is not None:
+            log.warning("执行工作区清理未确认，将在下次启动重试")
 
 
 def main() -> int:
@@ -23,6 +46,7 @@ def main() -> int:
         log.error("Worker 无法启动：%s", exc)
         return 1
     store = RunStore(RUNS_DIR)
+    execution_config = prepare_worker_execution(store.root, log)
     worker = Worker(db, store, settings)
 
     def request_stop(_signum, _frame):
@@ -33,7 +57,7 @@ def main() -> int:
 
     def cleanup():
         try:
-            shutdown_pools(store.root, wait_for_active=drained)
+            cleanup_worker_execution(store.root, execution_config, drained=drained, log=log)
         finally:
             db.dispose()
 

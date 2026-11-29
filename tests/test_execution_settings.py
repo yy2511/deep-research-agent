@@ -98,7 +98,7 @@ def test_saving_switch_and_old_clients_do_not_flip_permission(env_execution):
     assert reset["execution_enabled"] is None and reset["execution_effective"]["enabled"] is True
 
 
-def test_status_uses_same_resolution_as_research_start(env_execution, no_docker, monkeypatch):
+def test_status_uses_same_resolution_as_research_start(tmp_path, env_execution, no_docker, monkeypatch):
     env_execution(True)
     client = TestClient(web.app)
     status = client.get("/api/execution/status").json()
@@ -110,21 +110,24 @@ def test_status_uses_same_resolution_as_research_start(env_execution, no_docker,
     assert status["enabled"] is False and status["reason"] == "disabled" and status["source"] == "settings"
     assert no_docker[-1].enabled is False
 
-    started = []
-
-    def start(query, **kwargs):
-        started.append(kwargs["config"])
-        return "run-execution-off"
-    monkeypatch.setattr(web.app.state.registry, "start_simple_research", start)
+    from dra.runstore import RunStore
+    store = RunStore(tmp_path / "runs-exec")
+    monkeypatch.setattr(web.app.state, "store", store)
     response = client.post("/api/research", json={"query": "q", "mode": "simple"})
-    assert response.status_code == 200, response.text
-    assert started[0].execution == no_docker[-1]
+    assert response.status_code == 202, response.text
+    assert execution.ExecutionConfig.model_validate(
+        store.get_meta(response.json()["run_id"])["resolved_config"]["execution"]
+    ) == no_docker[-1]
 
     monkeypatch.setattr(rc, "_cache", rc.current().model_copy(update={"execution_enabled": True}))
     env_execution(False)
     assert client.get("/api/execution/status").json()["enabled"] is True
-    client.post("/api/research", json={"query": "q", "mode": "simple"})
-    assert started[1].execution.enabled is True and started[1].execution == no_docker[-1]
+    r2 = client.post("/api/research", json={"query": "q", "mode": "simple"})
+    assert r2.status_code == 202
+    resolved_exec = execution.ExecutionConfig.model_validate(
+        store.get_meta(r2.json()["run_id"])["resolved_config"]["execution"]
+    )
+    assert resolved_exec.enabled is True and resolved_exec == no_docker[-1]
 
 
 def test_run_skills_reports_whether_catalog_was_recorded(tmp_path, monkeypatch):
@@ -202,12 +205,11 @@ def test_lifespan_does_not_hide_broken_settings_file(tmp_path, env_execution, mo
         assert client.get("/api/execution/status").status_code == 500
 
 
-def test_lifespan_keeps_environment_cleanup_when_default_enabled(tmp_path, env_execution, monkeypatch):
+def test_worker_execution_lifecycle_keeps_environment_cleanup_when_default_enabled(tmp_path, env_execution, monkeypatch):
     from dra import execution_pool
     from dra.runstore import RunStore
+    from dra.worker.__main__ import cleanup_worker_execution, prepare_worker_execution
     store = RunStore(tmp_path / "runs")
-    monkeypatch.setattr(web.app.state, "store", store)
-    monkeypatch.setattr(web.app.state, "registry", run_service.RunRegistry(store))
     monkeypatch.setattr(execution_pool, "_POOLS", {})
     reaped, closed = [], []
 
@@ -217,18 +219,25 @@ def test_lifespan_keeps_environment_cleanup_when_default_enabled(tmp_path, env_e
         def __init__(self, run_root, config):
             pass
 
-        def shutdown(self):
-            closed.append(True)
+        def shutdown(self, *, wait_for_active=True):
+            closed.append(wait_for_active)
     monkeypatch.setattr(execution_pool, "ExecutionPool", FakePool)
     monkeypatch.setattr(execution, "reap_orphans", lambda root, config, *a: reaped.append(config.enabled) or [])
     env_execution(True)
+    # Web 进程切为纯入队后不再在启动时扫描沙箱容器，孤儿容器清理归属 Worker 生命周期。
     with TestClient(web.app):
-        assert reaped == [True] and len(execution_pool._POOLS) == 1
+        assert reaped == []
+    cfg = prepare_worker_execution(store.root)
+    assert reaped == [True] and len(execution_pool._POOLS) == 1
+    cleanup_worker_execution(store.root, cfg, drained=True)
     assert reaped == [True, True] and closed == [True]
 
 
-def test_backend_saved_selection_old_client_and_start_share_resolution(env_execution,no_docker,monkeypatch):
+def test_backend_saved_selection_old_client_and_start_share_resolution(tmp_path, env_execution,no_docker,monkeypatch):
+    from dra.runstore import RunStore
     env_execution(True)
+    store = RunStore(tmp_path / "runs-native")
+    monkeypatch.setattr(web.app.state, "store", store)
     client=TestClient(web.app)
     body={k:v for k,v in client.get('/api/config').json().items() if k in rc.RuntimeModelSettings.model_fields}
     response=client.put('/api/config',json={**body,'execution_backend':'native'})
@@ -239,9 +248,10 @@ def test_backend_saved_selection_old_client_and_start_share_resolution(env_execu
     assert response.json()['execution_backend']=='native'
     status=client.get('/api/execution/status').json()
     assert status['backend']=='native' and status['image'] is None
-    seen=[]
-    monkeypatch.setattr(web.app.state.registry,'start_simple_research',lambda query,**kwargs:seen.append(kwargs['config']) or 'native-run')
-    assert client.post('/api/research',json={'query':'q','mode':'simple'}).status_code==200
-    assert seen[0].execution==no_docker[-1]
+    queued = client.post('/api/research',json={'query':'q','mode':'simple'})
+    assert queued.status_code==202
+    assert execution.ExecutionConfig.model_validate(
+        store.get_meta(queued.json()['run_id'])['resolved_config']['execution']
+    )==no_docker[-1]
     response=client.put('/api/config',json={**body,'execution_backend':None})
     assert response.json()['execution_effective']['backend']=='docker'

@@ -197,14 +197,24 @@ def _adapter_config(provider="test"):
 
 
 @pytest.fixture
-def isolated_web(tmp_path, monkeypatch):
+def isolated_web(tmp_path, monkeypatch, database):
+    import threading
+    from dra.worker.service import Worker, WorkerSettings
+
     store = RunStore(tmp_path / "runs")
     monkeypatch.setattr(web.app.state, "store", store)
     monkeypatch.setattr(web.app.state, "registry", run_service.RunRegistry(store, max_active_runs=2))
     monkeypatch.setattr(web.app.state, "plan_store", PlanAttemptStore(tmp_path / "plans"))
     monkeypatch.setattr(runtime_config, "current", runtime_config._code_defaults)
     monkeypatch.setattr(runtime_config, "to_subagent_config", lambda _: _adapter_config())
-    return store
+    worker = Worker(database, store, WorkerSettings(concurrency=2, heartbeat_interval=0.05))
+    thread = threading.Thread(target=worker.run, name="dra-stream-test-worker", daemon=True)
+    thread.start()
+    try:
+        yield store
+    finally:
+        worker.request_stop()
+        thread.join(timeout=5)
 
 
 def _install_boundaries(monkeypatch, factory=None):  # noqa: ANN001
@@ -228,7 +238,7 @@ def _wait_done(client, run_id, timeout=20.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         detail = client.get(f"/api/runs/{run_id}").json()
-        if (detail.get("meta") or {}).get("status") not in {"running", None}:
+        if (detail.get("meta") or {}).get("status") not in {"queued", "preparing", "running", "cancelling", None}:
             return detail
         time.sleep(0.05)
     raise AssertionError(f"run {run_id} 未在 {timeout}s 内结束")
@@ -279,7 +289,7 @@ def _run_research(client, query=QUERY, *, mode="simple", full_llm_io=False):
     # 请求字段名以 ResearchReq 为准（trace_full_llm_io）；写错会静默走非调试档。
     body = {"query": query, "mode": mode, "trace_full_llm_io": full_llm_io}
     resp = client.post("/api/research", json=body)
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 202, resp.text
     run_id = resp.json()["run_id"]
     detail = _wait_done(client, run_id)
     return run_id, detail

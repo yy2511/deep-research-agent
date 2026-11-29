@@ -12,6 +12,7 @@ from fastapi import Depends, HTTPException, Request
 from dra.api.common import service_errors
 from dra.api.services import auth as auth_service
 from dra.api.services.auth import UserInfo
+from dra.api.services.event_hub import EventHub
 from dra.api.services.runs import RunRegistry
 from dra.db import Database
 from dra.runstore import PlanAttemptStore, RunStore
@@ -29,6 +30,10 @@ def get_registry(request: Request) -> RunRegistry:
     return request.app.state.registry
 
 
+def get_event_hub(request: Request) -> EventHub | None:
+    return getattr(request.app.state, "event_hub", None)
+
+
 def get_db(request: Request) -> Database | None:
     """数据库对象（连接池）。会话由业务层按操作自己开关，接口不持有会话（ADR 0006）。
 
@@ -40,6 +45,7 @@ def get_db(request: Request) -> Database | None:
 StoreDep = Annotated[RunStore, Depends(get_store)]
 PlanStoreDep = Annotated[PlanAttemptStore, Depends(get_plan_store)]
 RegistryDep = Annotated[RunRegistry, Depends(get_registry)]
+EventHubDep = Annotated[EventHub | None, Depends(get_event_hub)]
 DatabaseDep = Annotated[Database | None, Depends(get_db)]
 
 SESSION_COOKIE = "dra_session"

@@ -274,19 +274,7 @@ def failed_followup(tmp_path, monkeypatch, database):
     assert response.status_code == 500
     leftover = failures[0].parent.name
     assert store.get_meta(leftover)["status"] == "failed"
-
-    started = []
-
-    def start(query, **kwargs):
-        # 只核对追问判断，不真正开跑研究：按真实流程建好这一轮的目录。
-        context = kwargs["followup_context"]
-        started.append(kwargs["run_id"])
-        return store.create_run(query, None, {"mode": "simple"}, run_id=kwargs["run_id"], identity={
-            **{k: context[k] for k in ("conversation_id", "parent_run_id", "turn_index", "request_id")},
-            "followup_request": {"parent_run_id": context["parent_run_id"], "text": query}})
-
-    monkeypatch.setattr(registry, "start_simple_research", start)
-    return {"client": client, "parent": parent, "leftover": leftover, "started": started}
+    return {"client": client, "parent": parent, "leftover": leftover}
 
 
 def test_failed_followup_leaves_the_conversation_usable(failed_followup):
@@ -302,7 +290,7 @@ def test_retrying_the_same_followup_starts_a_reachable_turn(failed_followup):
     response = client.post(f"/api/research/{parent}/followup", json={"request_id": "r1", "text": "继续"})
     assert response.status_code == 202, response.text
     new_run = response.json()["run_id"]
-    assert new_run != leftover and failed_followup["started"] == [new_run]
+    assert new_run != leftover
     assert client.get(f"/api/runs/{new_run}").status_code == 200
     detail = client.get(f"/api/conversations/{parent}").json()
     assert [t["run_id"] for t in detail["turns"]] == [parent, new_run]

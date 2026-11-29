@@ -45,41 +45,65 @@ def test_registry_requires_positive_capacity(tmp_path):
         run_service.RunRegistry(RunStore(tmp_path), max_active_runs=0)
 
 
-def test_api_returns_429_when_capacity_is_full(monkeypatch, database, logged_in_user):
-    monkeypatch.setattr(runtime_config, "current", runtime_config._code_defaults)
-
-    def reject(*_args, **_kwargs):
-        raise run_service.ActiveRunLimitError("已有研究运行中")
-
-    monkeypatch.setattr(web.app.state.registry, "start_simple_research", reject)
-
-    with pytest.raises(HTTPException) as caught:
-        asyncio.run(research_api.api_research(research_api.ResearchReq(query="新问题", mode="simple"),
-                                     logged_in_user, registry=web.app.state.registry, db=database))
-
-    assert caught.value.status_code == 429
-    assert caught.value.detail == "已有研究运行中"
-    # 名额已满：数据库里先占的位已撤销（#30）。
+def test_api_returns_429_when_guest_already_has_active_run(tmp_path, monkeypatch, database):
+    from dra.api.services import auth, trial as trial_service
+    from dra.api.services.auth import ExternalProfile, UserInfo
+    from dra.db_tables import Conversation, ResearchTask, RunAttempt
     from sqlalchemy import func, select
 
-    from dra.db_tables import Conversation, ResearchTask, RunAttempt
+    store = RunStore(tmp_path / "runs")
+    trial_cfg = runtime_config.TrialSettings(provider="deepseek", model="deepseek-chat", per_user_daily_runs=3)
+    settings = runtime_config._code_defaults().model_copy(update={"trial": trial_cfg})
+    monkeypatch.setattr(runtime_config, "current", lambda: settings)
+
+    login = auth.login_external(database, ExternalProfile(provider="github", subject="g1", login="g1"))
+    guest_info = UserInfo(id=login.user.id, email=login.user.email, role="guest")
+
+    first = asyncio.run(
+        research_api.api_research(
+            research_api.ResearchReq(query="第一个问题", mode="simple"),
+            guest_info,
+            store=store,
+            registry=web.app.state.registry,
+            db=database,
+        )
+    )
+    assert first["status"] == "queued"
+
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(
+            research_api.api_research(
+                research_api.ResearchReq(query="第二个问题", mode="simple"),
+                guest_info,
+                store=store,
+                registry=web.app.state.registry,
+                db=database,
+            )
+        )
+
+    assert caught.value.status_code == 429
+    assert "排队或进行中" in caught.value.detail
     with database.session() as session:
         for table in (Conversation, ResearchTask, RunAttempt):
-            assert session.scalar(select(func.count()).select_from(table)) == 0
+            assert session.scalar(select(func.count()).select_from(table)) == 1
 
 
-def test_api_research_forwards_debug_full_io_flag(monkeypatch, database, logged_in_user):
+def test_api_research_forwards_debug_full_io_flag(tmp_path, monkeypatch, database, logged_in_user):
+    from dra.db_tables import ResearchTask
+    from dra.research_run import ExecutionSnapshot
+    from sqlalchemy import select
+
+    store = RunStore(tmp_path / "runs")
     monkeypatch.setattr(runtime_config, "current", runtime_config._code_defaults)
-    start = MagicMock(return_value="run-debug")
-    monkeypatch.setattr(web.app.state.registry, "start_simple_research", start)
 
     result = asyncio.run(research_api.api_research(research_api.ResearchReq(
         query="新问题", trace_full_llm_io=True,
         mode="simple",
-    ), logged_in_user, registry=web.app.state.registry, db=database))
+    ), logged_in_user, store=store, registry=web.app.state.registry, db=database))
 
-    assert result == {"run_id": "run-debug", "mode": "simple"}
-    start.assert_called_once_with(
-        "新问题", config=ANY, requirements=None, brief=None, full_llm_io=True,
-        run_id=ANY, user_id=logged_in_user.id, guest_limit=None,
-    )
+    assert result["status"] == "queued" and result["mode"] == "simple"
+    with database.session() as session:
+        task = session.scalar(select(ResearchTask).where(ResearchTask.id == result["task_id"]))
+        snap = ExecutionSnapshot.model_validate_json(task.config_snapshot)
+    assert snap.full_llm_io is True
+    assert store.get_meta(result["run_id"])["config_summary"]["full_llm_io"] is True

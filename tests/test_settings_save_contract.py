@@ -85,13 +85,12 @@ def test_browser_setting_roundtrip_and_old_client_preserves_it(tmp_path, monkeyp
 
 @pytest.mark.parametrize("enabled", [False, True])
 def test_call_limit_switch_saved_and_applied_to_new_research(tmp_path, monkeypatch, enabled):
+    from dra.runstore import RunStore
+
+    store = RunStore(tmp_path / "runs-limits")
+    monkeypatch.setattr(web.app.state, "store", store)
     monkeypatch.setattr(rc, "_CONFIG_PATH", tmp_path / "runtime_config.json")
     monkeypatch.setattr(rc, "_cache", None)
-    captured = []
-    def start(query, **kwargs):
-        captured.append(kwargs["config"])
-        return "offline-run"
-    monkeypatch.setattr(web.app.state.registry, "start_simple_research", start)
     with TestClient(web.app) as client:
         before = client.get("/api/config").json()
         assert before["call_limits_enabled"] is False
@@ -104,19 +103,22 @@ def test_call_limit_switch_saved_and_applied_to_new_research(tmp_path, monkeypat
         assert after["simple_budget"]["max_llm_calls"] == (20 if enabled else None)
         assert after["simple_budget"]["reserve_wrapup_calls"] == (1 if enabled else 0)
         assert after["subagent"] == before["subagent"]
-        assert client.post("/api/research", json={"query": "q", "mode": "simple"}).status_code == 200
-    assert captured[0].max_llm_calls == captured[0].max_tool_calls == (20 if enabled else None)
-    assert captured[0].wall_timeout_s is None
+        resp = client.post("/api/research", json={"query": "q", "mode": "simple"})
+        assert resp.status_code == 202
+    resolved = store.get_meta(resp.json()["run_id"])["resolved_config"]
+    assert resolved["max_llm_calls"] == resolved["max_tool_calls"] == (20 if enabled else None)
+    assert resolved["wall_timeout_s"] is None
 
 
 @pytest.mark.parametrize("limit", [None, 900.0])
 def test_time_limit_switch_saved_and_applied_to_new_research(tmp_path, monkeypatch, limit):
     """总时限默认关闭；开启后的秒数与关闭后的 None 都原样进入新研究。"""
+    from dra.runstore import RunStore
+
+    store = RunStore(tmp_path / "runs-timeout")
+    monkeypatch.setattr(web.app.state, "store", store)
     monkeypatch.setattr(rc, "_CONFIG_PATH", tmp_path / "runtime_config.json")
     monkeypatch.setattr(rc, "_cache", None)
-    captured = []
-    monkeypatch.setattr(web.app.state.registry, "start_simple_research",
-                        lambda query, **kwargs: captured.append(kwargs["config"]) or "offline-run")
     with TestClient(web.app) as client:
         before = client.get("/api/config").json()
         assert before["wall_timeout_s"] is None and before["simple_budget"]["wall_timeout_s"] is None
@@ -125,5 +127,6 @@ def test_time_limit_switch_saved_and_applied_to_new_research(tmp_path, monkeypat
         assert client.put("/api/config", json=body).status_code == 200
         monkeypatch.setattr(rc, "_cache", None)
         assert client.get("/api/config").json()["simple_budget"]["wall_timeout_s"] == limit
-        assert client.post("/api/research", json={"query": "q", "mode": "simple"}).status_code == 200
-    assert captured[0].wall_timeout_s == limit
+        resp = client.post("/api/research", json={"query": "q", "mode": "simple"})
+        assert resp.status_code == 202
+    assert store.get_meta(resp.json()["run_id"])["resolved_config"]["wall_timeout_s"] == limit

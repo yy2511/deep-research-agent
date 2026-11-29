@@ -4,7 +4,9 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 from pydantic import ValidationError
 
-from dra.api.deps import ADMIN_ONLY, RegistryDep
+from dra.api.common import service_errors
+from dra.api.deps import ADMIN_ONLY, DatabaseDep, RegistryDep
+from dra.api.services import task_queue
 from dra.api.services.runs import RunRegistry
 
 router = APIRouter()
@@ -19,8 +21,8 @@ def api_providers() -> list[dict]:
 
 
 @admin_router.post("/api/providers/refresh")
-def api_providers_refresh(*, registry: RegistryDep) -> list[dict]:
-    _provider_edit_guard(registry)
+def api_providers_refresh(*, registry: RegistryDep, db: DatabaseDep = None) -> list[dict]:
+    _provider_edit_guard(registry, db)
     from concurrent.futures import ThreadPoolExecutor
     from dra import provider_registry as pr
     providers=[p.name for p in pr.list_status()]
@@ -28,8 +30,12 @@ def api_providers_refresh(*, registry: RegistryDep) -> list[dict]:
         return [p.model_dump() for p in pool.map(pr.refresh_provider,providers)]
 
 
-def _provider_edit_guard(registry: "RunRegistry"):
-    if registry.active_count():
+def _provider_edit_guard(registry: "RunRegistry", db=None):
+    busy = registry.active_count()
+    if not busy and db is not None:
+        with service_errors():
+            busy = task_queue.queue_counts(db)["active_runs"]
+    if busy:
         raise HTTPException(409,"研究正在运行，请结束后修改 API 连接，避免影响正在发送的请求。")
 
 
@@ -42,25 +48,25 @@ def _provider_input(model, body):
 
 
 @admin_router.post('/api/providers')
-def api_provider_create(body: dict, *, registry: RegistryDep):
+def api_provider_create(body: dict, *, registry: RegistryDep, db: DatabaseDep = None):
     from dra import provider_registry as pr
-    _provider_edit_guard(registry)
+    _provider_edit_guard(registry, db)
     try:return pr.save_connection(_provider_input(pr.ConnectionInput,body)).model_dump()
     except ValueError as exc:raise HTTPException(400,str(exc))
 
 
 @admin_router.put('/api/providers/{provider}')
-def api_provider_update(provider: str, body: dict, *, registry: RegistryDep):
+def api_provider_update(provider: str, body: dict, *, registry: RegistryDep, db: DatabaseDep = None):
     from dra import provider_registry as pr
-    _provider_edit_guard(registry)
+    _provider_edit_guard(registry, db)
     try:return pr.save_connection(_provider_input(pr.ConnectionInput,body),provider).model_dump()
     except ValueError as exc:raise HTTPException(400,str(exc))
 
 
 @admin_router.delete('/api/providers/{provider}')
-def api_provider_delete(provider: str, *, registry: RegistryDep):
+def api_provider_delete(provider: str, *, registry: RegistryDep, db: DatabaseDep = None):
     from dra import provider_registry as pr, runtime_config
-    _provider_edit_guard(registry)
+    _provider_edit_guard(registry, db)
     used=[name for name in ('planner','subagent','vision') if getattr(runtime_config.current(),name).provider==provider]
     if used:raise HTTPException(409,'该连接仍被模型设置使用（'+', '.join(used)+'），请先更换并保存模型设置。')
     try:pr.delete_connection(provider)

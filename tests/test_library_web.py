@@ -41,16 +41,17 @@ def test_upload_preview_search_remove(library_web):
 
 
 def test_research_pins_selection_and_refuses_unready_or_empty(library_web, monkeypatch):
-    client, library, (_, registry) = library_web
-    captured = []
-    monkeypatch.setattr(registry, "start_simple_research", lambda query, **kw: captured.append(kw["config"]) or "test")
+    client, library, (store, registry) = library_web
+    if getattr(registry, "_test_worker", None) is not None:
+        registry._test_worker.request_stop()
     bad = client.post("/api/research", json={"query": "资料研究", "mode": "simple", "source_mode": "library"})
-    assert bad.status_code == 400 and not captured
+    assert bad.status_code == 400 and store.list_runs() == []
     v = library.import_bytes("a.md", "备份 43 天。".encode(), wait=True)
     response = client.post("/api/research", json={"query": "资料研究", "mode": "simple", "source_mode": "library", "document_ids": [v["document_id"]]})
-    assert response.status_code == 200
-    assert captured[0].source_mode == "library"
-    assert captured[0].library_selection["version_ids"] == [v["version_id"]]
+    assert response.status_code == 202
+    resolved = store.get_meta(response.json()["run_id"])["resolved_config"]
+    assert resolved["source_mode"] == "library"
+    assert resolved["library_selection"]["version_ids"] == [v["version_id"]]
     assert client.post("/api/research", json={"query": "x", "mode": "simple", "source_mode": "invalid"}).status_code == 422
 
 

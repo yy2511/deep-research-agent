@@ -42,8 +42,10 @@ def _config(**overrides):
 
 
 @pytest.fixture
-def isolated_web(tmp_path, monkeypatch):
-    """隔离运行目录与注册表；simple 预算走测试配置。"""
+def isolated_web(tmp_path, monkeypatch, database):
+    """隔离运行目录与注册表，并启动真实后台 Worker 消费数据库队列（阶段 3-3）。"""
+    from dra.worker.service import Worker, WorkerSettings
+
     store = RunStore(tmp_path / "runs")
     registry = run_service.RunRegistry(store, max_active_runs=1)
     monkeypatch.setattr(web.app.state, "store", store)
@@ -52,7 +54,15 @@ def isolated_web(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime_config, "current", runtime_config._code_defaults)
     # 主线只要子 Agent 配置，走的是独立入口；夹具要跟随 runtime_config 的对外接口。
     monkeypatch.setattr(runtime_config, "to_subagent_config", lambda _: _adapter_config())
-    return store, registry
+    worker = Worker(database, store, WorkerSettings(concurrency=1, heartbeat_interval=0.05))
+    registry._test_worker = worker
+    thread = threading.Thread(target=worker.run, name="dra-test-worker", daemon=True)
+    thread.start()
+    try:
+        yield store, registry
+    finally:
+        worker.request_stop()
+        thread.join(timeout=5)
 
 
 def _adapter_config(provider="test"):
@@ -102,6 +112,8 @@ def _install_boundaries(monkeypatch, *, turns=None):
             run_id=run_id,
             checkpoint_dir=checkpoint_dir,
             resume=resume,
+            user_input=kwargs.get("user_input"),
+            guard_delivery=kwargs.get("guard_delivery"),
             model_call=model_call,
             search_fn=search_fn,
             ref_resolver=script,
@@ -112,12 +124,12 @@ def _install_boundaries(monkeypatch, *, turns=None):
 
 
 def _wait_done(client, run_id, timeout=15.0):
-    """等 run 收尾（SSE 之外的确定性等待：轮询 meta 状态）。"""
+    """等 run 收尾（SSE 之外的确定性等待：轮询权威运行状态）。"""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         detail = client.get(f"/api/runs/{run_id}").json()
         status = (detail.get("meta") or {}).get("status")
-        if status not in {"running", None}:
+        if status not in {"queued", "preparing", "running", "cancelling", None}:
             return detail
         time.sleep(0.05)
     raise AssertionError(f"run {run_id} 未在 {timeout}s 内结束")
@@ -144,7 +156,7 @@ class TestSimpleEndToEnd:
                             lambda: runtime_config._code_defaults().model_copy(update={"call_limits_enabled": True}))
         with TestClient(web.app) as client:
             response = client.post("/api/research", json={"query": QUERY, "mode": "simple"})
-            assert response.status_code == 200, response.text
+            assert response.status_code == 202, response.text
             run_id = response.json()["run_id"]
             detail = _wait_done(client, run_id)
             payload = client.get(f"/api/runs/{run_id}/simple").json()
@@ -161,7 +173,7 @@ class TestSimpleEndToEnd:
         _install_boundaries(monkeypatch)
         with TestClient(web.app) as client:
             resp = client.post("/api/research", json={"query": QUERY, "mode": "simple"})
-            assert resp.status_code == 200, resp.text
+            assert resp.status_code == 202, resp.text
             body = resp.json()
             assert body["mode"] == "simple"
             run_id = body["run_id"]
@@ -505,7 +517,10 @@ class TestSimpleCancelAndCapacity:
                 model_calls.append(1)
                 if len(model_calls) == 1:
                     entered.set()
-                    release.wait(10)  # 第一次回包前等取消
+                    release.wait(10)  # 第一次回包前等取消送达 Worker
+                    deadline = time.monotonic() + 2.0
+                    while not original_checked() and time.monotonic() < deadline:
+                        time.sleep(0.01)
                 return script(messages, **kw)
 
             return original(
@@ -515,6 +530,8 @@ class TestSimpleCancelAndCapacity:
                 run_id=run_id,
                 checkpoint_dir=checkpoint_dir,
                 resume=resume,
+                user_input=kwargs.get("user_input"),
+                guard_delivery=kwargs.get("guard_delivery"),
                 model_call=model_call,
                 search_fn=lambda q: [_doc()],
                 ref_resolver=script,
@@ -536,12 +553,10 @@ class TestSimpleCancelAndCapacity:
         assert detail["meta"]["status"] == "cancelled"
 
     def test_cancel_during_run_keeps_slot_until_background_exits(self, isolated_web, monkeypatch):
-        """取消后名额保持占用：后台仍在跑时第二次启动必须被拒。"""
-        store, registry = isolated_web
+        """取消后 Worker 名额保持占用：后台仍在跑时第二次提交进入 queued 排队，绝不提前抢跑。"""
+        store, _registry = isolated_web
         release = threading.Event()
         entered = threading.Event()
-        script = Script(_FINISH_SEQUENCE)
-
         from dra import research as research_entry
 
         original = research_entry.run_minimal_research
@@ -556,6 +571,7 @@ class TestSimpleCancelAndCapacity:
             resume=False,
             **kwargs,
         ):
+            run_script = Script(_FINISH_SEQUENCE)
             entered.set()
             assert release.wait(10), "测试没有放行后台线程"
             return original(
@@ -565,9 +581,11 @@ class TestSimpleCancelAndCapacity:
                 run_id=run_id,
                 checkpoint_dir=checkpoint_dir,
                 resume=resume,
-                model_call=script,
+                user_input=kwargs.get("user_input"),
+                guard_delivery=kwargs.get("guard_delivery"),
+                model_call=run_script,
                 search_fn=lambda q: [_doc()],
-                ref_resolver=script,
+                ref_resolver=run_script,
             )
 
         monkeypatch.setattr(research_entry, "run_minimal_research", run_minimal)
@@ -580,25 +598,31 @@ class TestSimpleCancelAndCapacity:
             cancel = client.post(f"/api/research/{run_id}/cancel")
             assert cancel.json()["status"] == "cancelling"
 
-            # 关键断言：后台仍未退出 → 名额没释放 → 第二次启动被容量限制拒绝
+            # 关键断言：后台仍未退出 → Worker 并发槽位仍被占用 → 第二次提交保持 queued 不开跑
             second = client.post("/api/research", json={"query": QUERY, "mode": "simple"})
-            assert second.status_code == 429, second.text
-            assert "避免重复付费" in second.json()["detail"]
-            assert registry.active_count() == 1, "后台未退出时名额必须仍被占用"
+            assert second.status_code == 202, second.text
+            second_id = second.json()["run_id"]
+            time.sleep(0.15)
+            assert client.get(f"/api/runs/{second_id}").json()["meta"]["status"] == "queued"
+            health = client.get("/healthz").json()
+            assert health["active_runs"] == 1 and health["queued_runs"] == 1
 
             release.set()
             _wait_done(client, run_id)
-            assert registry.active_count() == 0, "线程退出后名额才释放"
+            detail_second = _wait_done(client, second_id)
+            assert detail_second["meta"]["status"] == "done"
+            assert client.get("/healthz").json()["active_runs"] == 0
 
             # 名额释放后可以再启动
             third = client.post("/api/research", json={"query": QUERY, "mode": "simple"})
-            assert third.status_code == 200
+            assert third.status_code == 202
+            _wait_done(client, third.json()["run_id"])
 
     def test_cancel_before_start_is_rejected_by_capacity_not_released(
         self, isolated_web, monkeypatch
     ):
-        """第一次取消后、后台仍在等待时，第二次启动不能因为"取消过"而提前放行。"""
-        store, registry = isolated_web
+        """第一次取消后、后台仍在等待退出时，槽位仍计为 active_runs=1，直到线程真正退出。"""
+        store, _registry = isolated_web
         release = threading.Event()
         entered = threading.Event()
         script = Script(_FINISH_SEQUENCE)
@@ -626,6 +650,8 @@ class TestSimpleCancelAndCapacity:
                 run_id=run_id,
                 checkpoint_dir=checkpoint_dir,
                 resume=resume,
+                user_input=kwargs.get("user_input"),
+                guard_delivery=kwargs.get("guard_delivery"),
                 model_call=script,
                 search_fn=lambda q: [_doc()],
                 ref_resolver=script,
@@ -638,10 +664,10 @@ class TestSimpleCancelAndCapacity:
             ]
             assert entered.wait(10)
             client.post(f"/api/research/{run_id}/cancel")
-            assert registry.active_count() == 1, "后台未退出时名额必须仍被占用"
+            assert client.get("/healthz").json()["active_runs"] == 1, "后台未退出时名额必须仍被占用"
             release.set()
             _wait_done(client, run_id)
-            assert registry.active_count() == 0
+            assert client.get("/healthz").json()["active_runs"] == 0
 
     def test_simple_resume_is_refused(self, isolated_web, monkeypatch):
         store, registry = isolated_web

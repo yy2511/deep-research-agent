@@ -146,14 +146,6 @@ def test_research_endpoint_idempotency_key_deduplicates_and_rejects_tampering(tm
     monkeypatch.setattr(web.app.state, "registry", registry)
     _set_trial()
 
-    started_runs = []
-
-    def fake_start(query, **kwargs):
-        started_runs.append(kwargs["run_id"])
-        return kwargs["run_id"]
-
-    monkeypatch.setattr(registry, "start_simple_research", fake_start)
-
     alice, alice_token = _create_member(database, "alice@example.com", daily_runs=2)
     bob, bob_token = _create_member(database, "bob@example.com", daily_runs=2)
     alice_client = TestClient(web.app, cookies={SESSION_COOKIE: alice_token})
@@ -162,9 +154,8 @@ def test_research_endpoint_idempotency_key_deduplicates_and_rejects_tampering(tm
     body = {"query": "PostgreSQL SKIP LOCKED 原理", "mode": "simple", "idempotency_key": "idem-key-01"}
     r1 = alice_client.post("/api/research", json=body)
     r2 = alice_client.post("/api/research", json=body)
-    assert r1.status_code == 200 and r2.status_code == 200
+    assert r1.status_code == 202 and r2.status_code == 202
     assert r1.json()["run_id"] == r2.json()["run_id"]
-    assert len(started_runs) == 1
     assert _counter_sum(database, f"user:{alice.id}") == 1
 
     # 同一用户修改查询内容却复用同一 idempotency_key：返回 409，不扣第 2 次额度。
@@ -174,9 +165,9 @@ def test_research_endpoint_idempotency_key_deduplicates_and_rejects_tampering(tm
 
     # 不同用户使用相同字面值的 idempotency_key 互不冲突。
     r_bob = bob_client.post("/api/research", json=body)
-    assert r_bob.status_code == 200
+    assert r_bob.status_code == 202
     assert r_bob.json()["run_id"] != r1.json()["run_id"]
-    assert len(started_runs) == 2
+    assert len(store.list_runs()) == 2
 
 
 # ---- 3. #40 追问并发去重（相同 request_id 只跑一次；同父不同追问只成一单） -------------
@@ -195,7 +186,7 @@ def test_overlapping_followup_same_request_id_starts_only_once(tmp_path, monkeyp
     store.save_simple_result(parent, {"draft": "结论", "cards": [], "sources": [], "calls": [], "requirements": []})
     store.finalize(parent, "done", {})
 
-    started_ids = []
+    created_ids = []
     first_committed = threading.Event()
     allow_return = threading.Event()
     real_reserve_followup = run_records.reserve_followup
@@ -203,37 +194,12 @@ def test_overlapping_followup_same_request_id_starts_only_once(tmp_path, monkeyp
     def paused_after_commit(*args, **kwargs):
         res = real_reserve_followup(*args, **kwargs)
         if res.created:
-            # 精确停在“占位事务已提交、但尚未进入 start_followup 写 meta.json”的竞争窗口（#40）。
+            created_ids.append(res.run_id)
             first_committed.set()
             assert allow_return.wait(5)
         return res
 
-    def fake_start_followup(*args, **kwargs):
-        rid = kwargs["reserved_run_id"]
-        started_ids.append(rid)
-        store.create_run(
-            "同一追问",
-            None,
-            {"mode": "simple"},
-            run_id=rid,
-            identity={
-                "conversation_id": parent,
-                "parent_run_id": parent,
-                "turn_index": 2,
-                "request_id": "req-dup",
-                "followup_request": {"parent_run_id": parent, "text": "同一追问"},
-            },
-        )
-        return {
-            "run_id": rid,
-            "conversation_id": parent,
-            "turn_index": 2,
-            "status": "running",
-            "parent_run_id": parent,
-        }
-
     monkeypatch.setattr(run_records, "reserve_followup", paused_after_commit)
-    monkeypatch.setattr(run_service, "start_followup", fake_start_followup)
 
     async def scenario():
         t1 = asyncio.create_task(
@@ -250,7 +216,7 @@ def test_overlapping_followup_same_request_id_starts_only_once(tmp_path, monkeyp
 
     res1, res2 = asyncio.run(scenario())
     assert res1["run_id"] == res2["run_id"]
-    assert len(started_ids) == 1
+    assert len(created_ids) == 1
     assert _counter_sum(database, f"user:{user.id}") == 2  # 首问 1 次 + 追问仅扣 1 次
     with database.session() as session:
         turns = list(
@@ -264,33 +230,31 @@ def test_overlapping_followup_same_request_id_starts_only_once(tmp_path, monkeyp
 def test_overlapping_distinct_followups_on_same_parent_allow_exactly_one(tmp_path, monkeypatch, database):
     store = RunStore(tmp_path / "runs")
     registry = run_service.RunRegistry(store, max_active_runs=4)
+    monkeypatch.setattr(runtime_config, "current", runtime_config._code_defaults)
+    monkeypatch.setattr(runtime_config, "to_subagent_config", lambda _: SimpleConfig().adapter)
     user, _ = _create_member(database, "race@example.com", daily_runs=5)
     parent = "20261128-010000-parent02"
     run_records.reserve_new_run(database, user.id, parent, "首问")
     task_queue.complete_attempt(database, parent, outcome="succeeded", delivery_status="done")
     store.create_run("首问", None, {"mode": "simple"}, run_id=parent)
+    store.save_simple_result(parent, {"draft": "结论", "cards": [], "sources": [], "calls": [], "requirements": []})
     store.finalize(parent, "done", {})
 
     first_committed = threading.Event()
     allow_return = threading.Event()
-    started = []
+    created_ids = []
     real_reserve_followup = run_records.reserve_followup
 
     def paused_after_commit(*args, **kwargs):
         res = real_reserve_followup(*args, **kwargs)
+        if res.created:
+            created_ids.append(res.run_id)
         if not first_committed.is_set():
             first_committed.set()
             assert allow_return.wait(5)
         return res
 
-    def fake_start_followup(*args, **kwargs):
-        rid = kwargs["reserved_run_id"]
-        started.append(rid)
-        store.create_run("追问", None, {"mode": "simple"}, run_id=rid)
-        return {"run_id": rid, "conversation_id": parent, "turn_index": 2, "status": "running", "parent_run_id": parent}
-
     monkeypatch.setattr(run_records, "reserve_followup", paused_after_commit)
-    monkeypatch.setattr(run_service, "start_followup", fake_start_followup)
 
     async def scenario():
         t1 = asyncio.create_task(
@@ -310,7 +274,7 @@ def test_overlapping_distinct_followups_on_same_parent_allow_exactly_one(tmp_pat
     conflicts = [o for o in outcomes if isinstance(o, Conflict)]
     assert len(successes) == 1 and len(conflicts) == 1
     assert "新一轮" in str(conflicts[0])
-    assert len(started) == 1
+    assert len(created_ids) == 1
     assert _counter_sum(database, f"user:{user.id}") == 2  # 被拒的那条未多扣次数
 
 

@@ -50,9 +50,12 @@ def reserve_new_run(
     idempotency_key: str | None = None,
     fingerprint: str | None = None,
     config_snapshot: str | None = None,
-) -> quotas.Access:
+    snapshot_factory=None,
+    on_created=None,
+    check_guest_active: bool = False,
+) -> task_queue.EnqueueResult:
     """新研究占位：新对话 + 任务 + 首次执行尝试，同一事务。"""
-    result = task_queue.enqueue_new_task(
+    return task_queue.enqueue_new_task(
         db,
         user_id,
         run_id,
@@ -60,9 +63,10 @@ def reserve_new_run(
         idempotency_key=idempotency_key,
         fingerprint=fingerprint,
         config_snapshot=config_snapshot,
-        check_guest_active=False,
+        snapshot_factory=snapshot_factory,
+        on_created=on_created,
+        check_guest_active=check_guest_active,
     )
-    return result.access
 
 
 @dataclass(frozen=True)
@@ -74,6 +78,7 @@ class FollowupReservation:
     turn_index: int = 1
     status: str = "queued"
     created: bool = True
+    task_id: int = 0
 
     def __iter__(self):
         # 保留历史两个返回值的解包约定，启动层另外读取原子占位时的有效权限与幂等标记。
@@ -92,6 +97,11 @@ def reserve_followup(
     *,
     trial=None,
     config_snapshot: str | None = None,
+    snapshot_factory=None,
+    on_created=None,
+    check_parent_finished: bool = False,
+    parent_meta_unfinished: bool = False,
+    check_guest_active: bool = False,
 ) -> FollowupReservation:
     """追问占位：在同一 Conversation 行锁事务内完成重复去重、最新轮核验与扣次（#30、#40、#84）。"""
     result = task_queue.enqueue_followup_task(
@@ -103,8 +113,11 @@ def reserve_followup(
         request_id=request_id,
         fingerprint=fingerprint,
         config_snapshot=config_snapshot,
-        check_parent_finished=False,
-        check_guest_active=False,
+        snapshot_factory=snapshot_factory,
+        on_created=on_created,
+        check_parent_finished=check_parent_finished,
+        parent_meta_unfinished=parent_meta_unfinished,
+        check_guest_active=check_guest_active,
         counted_loader=lambda session, cid: conversation_run_ids(session, cid),
     )
     return FollowupReservation(
@@ -115,38 +128,58 @@ def reserve_followup(
         turn_index=result.turn_index,
         status=result.status,
         created=result.created,
+        task_id=result.task_id,
     )
 
 
-def release(db: Database, run_id: str) -> None:
-    """撤销占位：删执行记录、请求；对话里没有别的请求时连对话一起删。"""
+def release(db: Database, run_id: str, *, runs_root: Path | None = None) -> bool:
+    """撤销尚未开跑的占位：删执行记录与请求（若为重试则回退到上一尝试）；返回是否已实际撤销。"""
+    import shutil
+
+    released = False
     with database_errors(), db.session() as session:
         quotas.begin_write(session)
         task, attempt = task_queue.lock_task_attempt(session, run_id)
-        if attempt is None:
-            return
+        if attempt is None or attempt.status != "queued":
+            return False
         ledger = session.get(QuotaReservation, f"run:{run_id}")
         if ledger is not None and ledger.state == "started":
-            return  # 已开始的研究不能通过启动补偿删除归属或退款。
+            return False  # 已开始的研究不能通过启动补偿删除归属或退款。
+        had_ledger = ledger is not None
         quotas.refund_in_session(session, f"run:{run_id}")
         session.delete(attempt)
         session.flush()
-        conversation_id = task.conversation_id
-        session.delete(task)
-        session.flush()
-        latest_remaining = session.scalars(
-            select(ResearchTask)
-            .where(ResearchTask.conversation_id == conversation_id)
-            .order_by(ResearchTask.turn_index.desc())
+        prev_attempt = session.scalars(
+            select(RunAttempt)
+            .where(RunAttempt.task_id == task.id)
+            .order_by(RunAttempt.attempt_no.desc())
         ).first()
-        if latest_remaining is None:
-            session.execute(delete(Conversation).where(Conversation.id == conversation_id))
+        if prev_attempt is not None:
+            task.current_run_id = prev_attempt.run_id
+            task.status = prev_attempt.status
+            if not had_ledger and prev_attempt.status == "interrupted" and task.free_interrupted_retries_used > 0:
+                task.free_interrupted_retries_used -= 1
+        else:
+            conversation_id = task.conversation_id
+            session.delete(task)
+            session.flush()
+            latest_remaining = session.scalars(
+                select(ResearchTask)
+                .where(ResearchTask.conversation_id == conversation_id)
+                .order_by(ResearchTask.turn_index.desc())
+            ).first()
+            if latest_remaining is None:
+                session.execute(delete(Conversation).where(Conversation.id == conversation_id))
+        released = True
+    if released and runs_root is not None:
+        shutil.rmtree(Path(runs_root) / run_id, ignore_errors=True)
+    return released
 
 
-def release_quietly(db: Database, run_id: str) -> None:
+def release_quietly(db: Database, run_id: str, *, runs_root: Path | None = None) -> None:
     """补偿时用：撤销失败只记日志，不盖住原来的错误。"""
     try:
-        release(db, run_id)
+        release(db, run_id, runs_root=runs_root)
     except Exception:
         log.warning("撤销研究 %s 的数据库占位失败，留下了没有运行目录的记录", run_id, exc_info=True)
 

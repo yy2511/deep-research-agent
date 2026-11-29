@@ -21,6 +21,7 @@ def test_healthz_reports_capacity_without_external_calls(monkeypatch):
     assert response.status_code == 200
     assert response.json() == {
         "status": "ok",
+        "queued_runs": 0,
         "active_runs": 1,
         "max_active_runs": 2,
     }

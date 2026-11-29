@@ -7,7 +7,7 @@ from __future__ import annotations
 import json
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import Field
 
@@ -18,14 +18,23 @@ from dra.api.common import (
     _StrictPayload,
     service_errors,
 )
-from dra.api.deps import OWNED_RUN, READABLE_RUN, CurrentUserDep, ReadyDatabaseDep, RegistryDep, StoreDep
+from dra.api.deps import (
+    OWNED_RUN,
+    READABLE_RUN,
+    CurrentUserDep,
+    DatabaseDep,
+    EventHubDep,
+    ReadyDatabaseDep,
+    RegistryDep,
+    StoreDep,
+)
 from dra.api.services import runs as run_service
 from dra.api.services import trial as trial_service
 from dra.api.services.ids import PUBLIC_ID_PATTERN
 from dra.site_filter import MAX_BLOCKED_SITES
 
 router = APIRouter()
-# 带研究编号的修改接口（追问、发消息、取消）：只有本人能操作（#31）。
+# 带研究编号的修改接口（追问、重试、发消息、取消）：只有本人能操作（#31）。
 run_router = APIRouter(dependencies=OWNED_RUN)
 # 进度流是查看接口：属于自己或属于示例（#47）。
 read_router = APIRouter(dependencies=READABLE_RUN)
@@ -46,22 +55,22 @@ class ResearchReq(_StrictPayload):
     blocked_sites: list[str] = Field(default_factory=list, max_length=MAX_BLOCKED_SITES)
 
 
-@router.post("/api/research")
-async def api_research(req: ResearchReq, user: CurrentUserDep, *, registry: RegistryDep,
-                       db: ReadyDatabaseDep) -> dict:
+@router.post("/api/research", status_code=202)
+async def api_research(req: ResearchReq, user: CurrentUserDep, *, store: StoreDep = None,
+                       registry: RegistryDep, db: ReadyDatabaseDep) -> dict:
     if not req.query.strip():
         raise HTTPException(400, "query 不能为空")
     with service_errors():
-        # 访客（#49）：试用模型未设置时 503；用完次数 429；来源选项不对 400。
+        # 访客（#49）：试用模型未设置时 503；用完次数或已有未结束任务 429；来源选项不对 400。
         trial = trial_service.for_user(user)
-        run_id = await run_service.start_owned_research(
-            db, registry, user.id, req.query, trial=trial, idempotency_key=req.idempotency_key,
-            brief=req.brief, skill_selection=req.skill_selection,
-            source_mode=req.source_mode, document_ids=req.document_ids,
-            library_rerank=req.library_rerank, mcp_server_ids=req.mcp_server_ids,
-            blocked_sites=req.blocked_sites, full_llm_io=req.trace_full_llm_io,
+        return await run_service.start_owned_research(
+            db, registry, user.id, req.query, store=store, trial=trial,
+            idempotency_key=req.idempotency_key, brief=req.brief,
+            skill_selection=req.skill_selection, source_mode=req.source_mode,
+            document_ids=req.document_ids, library_rerank=req.library_rerank,
+            mcp_server_ids=req.mcp_server_ids, blocked_sites=req.blocked_sites,
+            full_llm_io=req.trace_full_llm_io,
         )
-    return {"run_id": run_id, "mode": "simple"}
 
 
 class FollowupReq(_StrictPayload):
@@ -79,20 +88,65 @@ async def api_followup(run_id: str, req: FollowupReq, user: CurrentUserDep, *, s
             trial=trial_service.for_user(user))
 
 
+class RetryReq(_StrictPayload):
+    idempotency_key: str = Field(min_length=1, max_length=64, pattern=PUBLIC_ID_PATTERN)
+
+
+@run_router.post("/api/research/{run_id}/retry", status_code=202)
+async def api_retry(run_id: str, req: RetryReq, user: CurrentUserDep, *, store: StoreDep,
+                    db: ReadyDatabaseDep) -> dict:
+    _require_valid_run_id(run_id)
+    with service_errors():
+        return await run_service.retry_owned_run(
+            db, store, user.id, run_id, idempotency_key=req.idempotency_key,
+        )
+
+
 _FIXTURE = _ROOT / "fixtures" / "demo_run" / "events.jsonl"
 
 
 def _sse_frame(evt: dict) -> str:
-    return f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+    seq = evt.get("seq")
+    payload = json.dumps(evt, ensure_ascii=False)
+    if isinstance(seq, int) and seq >= 0:
+        return f"id: {seq}\ndata: {payload}\n\n"
+    return f"data: {payload}\n\n"
+
+
+def _resolve_after_seq(after_seq: int, last_event_id: str | None) -> int:
+    if after_seq < -1:
+        raise HTTPException(400, "after_seq 须为 >= -1 的整数")
+    cursor = after_seq
+    if last_event_id is not None and last_event_id.strip() != "":
+        try:
+            parsed = int(last_event_id.strip())
+        except ValueError:
+            raise HTTPException(400, "Last-Event-ID 须为整数") from None
+        if parsed < -1:
+            raise HTTPException(400, "Last-Event-ID 须为 >= -1 的整数")
+        cursor = max(cursor, parsed)
+    return cursor
 
 
 @read_router.get("/api/research/{run_id}/stream")
-async def api_stream(run_id: str, compact: bool = False, *, registry: RegistryDep) -> StreamingResponse:
-    """SSE：原子「订阅+快照」后先补发 backlog 再续推 live，按 seq 去重——
-    刷新页面 = 重连 = 不丢现场。end 事件后关流（EventSource 侧 close 防自动重连）。"""
+async def api_stream(
+    run_id: str,
+    compact: bool = False,
+    after_seq: int = -1,
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    *,
+    store: StoreDep,
+    registry: RegistryDep,
+    db: DatabaseDep,
+    event_hub: EventHubDep = None,
+) -> StreamingResponse:
+    """SSE：支持跨进程 ``events.jsonl`` + ``EventHub``、``after_seq`` 与 ``Last-Event-ID`` 续传。"""
     _require_valid_run_id(run_id)
+    cursor = _resolve_after_seq(after_seq, last_event_id)
     with service_errors():
-        events = run_service.follow_events(registry, run_id)
+        events = run_service.follow_events(
+            registry, run_id, db=db, store=store, event_hub=event_hub, after_seq=cursor,
+        )
 
     async def gen():
         try:
@@ -119,17 +173,18 @@ class ResearchMessageReq(_StrictPayload):
 
 @run_router.post("/api/research/{run_id}/messages", status_code=202)
 def api_research_message(run_id: str, req: ResearchMessageReq, *, store: StoreDep,
-                         registry: RegistryDep) -> dict:
+                         registry: RegistryDep, db: DatabaseDep = None) -> dict:
     _require_valid_run_id(run_id)
     if not req.text.strip():
         raise HTTPException(422, "消息不能为空")
     with service_errors():
-        return run_service.post_message(store, registry, run_id, req.message_id, req.text)
+        return run_service.post_message(store, registry, run_id, req.message_id, req.text, db=db)
 
 
 @run_router.post("/api/research/{run_id}/cancel")
-def api_cancel(run_id: str, *, store: StoreDep, registry: RegistryDep) -> dict:
-    """请求协作式取消，真实研究线程结束后释放名额。"""
+def api_cancel(run_id: str, *, store: StoreDep, registry: RegistryDep,
+               db: DatabaseDep = None) -> dict:
+    """请求取消：queued 立即取消并退回次数；running 协作式取消等待后台线程结束。"""
     _require_valid_run_id(run_id)
     with service_errors():
-        return {"status": run_service.cancel(store, registry, run_id)}
+        return {"status": run_service.cancel(store, registry, run_id, db=db)}

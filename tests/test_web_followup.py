@@ -42,38 +42,43 @@ def test_two_followups_preserve_original_and_import_provenance(tmp_path, monkeyp
         calls.append(script)
         return original(query, requirements, model_call=script, **kwargs)
     monkeypatch.setattr(research, "run_minimal_research", run)
+    import threading
+    from dra.worker.service import Worker, WorkerSettings
+    worker = Worker(database, store, WorkerSettings(concurrency=1, heartbeat_interval=0.05))
+    wt = threading.Thread(target=worker.run, daemon=True)
+    wt.start()
     hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
               for p in store._dir(parent).iterdir() if p.is_file()}
-    with TestClient(web.app) as client:
-        latest = parent
-        for turn in (2, 3):
-            body = {"request_id": f"follow-{turn}", "text": "解释日志保留政策"}
-            response = client.post(f"/api/research/{latest}/followup", json=body)
-            assert response.status_code == 202, response.text
-            new = response.json()["run_id"]
-            assert response.json()["turn_index"] == turn
-            done = _wait_done(client, new)
-            assert done["meta"]["status"] == "done", done
-            # final meta 可以先于后台 finally；真实句柄退出以后才接收下一轮。
-            deadline = time.monotonic() + 2
-            while registry.runs[new].busy and time.monotonic() < deadline:
-                time.sleep(.01)
-            assert client.post(f"/api/research/{latest}/followup", json=body).json()["run_id"] == new
-            result = client.get(f"/api/runs/{new}/simple").json()
-            assert result["cards"][0]["origin"]["run_id"] == parent
-            assert result["cards"][0]["quote"] in raw
-            assert result["sources"][0]["revalidated_at"] is None
-            material = client.get(f"/api/runs/{new}/materials").json()
-            assert material["cards"] == result["cards"]
-            assert client.get(f"/api/runs/{new}/sources/s1").text == raw
-            latest = new
-        assert len(calls) == 2
-        assert client.post(f"/api/research/{parent}/followup", json={"request_id":"stale", "text":"继续"}).status_code == 409
-        turns = client.get(f"/api/conversations/{parent}").json()
-        assert turns["total"] == 3 and turns["latest_run_id"] == latest
-        assert len(client.get("/api/conversations").json()) == 1
-        assert "read_research_history" in calls[0].tool_schemas[0]
-        assert "⟦第1轮·c1⟧" in str(calls[0].seen[0])
+    try:
+        with TestClient(web.app) as client:
+            latest = parent
+            for turn in (2, 3):
+                body = {"request_id": f"follow-{turn}", "text": "解释日志保留政策"}
+                response = client.post(f"/api/research/{latest}/followup", json=body)
+                assert response.status_code == 202, response.text
+                new = response.json()["run_id"]
+                assert response.json()["turn_index"] == turn
+                done = _wait_done(client, new)
+                assert done["meta"]["status"] == "done", done
+                assert client.post(f"/api/research/{latest}/followup", json=body).json()["run_id"] == new
+                result = client.get(f"/api/runs/{new}/simple").json()
+                assert result["cards"][0]["origin"]["run_id"] == parent
+                assert result["cards"][0]["quote"] in raw
+                assert result["sources"][0]["revalidated_at"] is None
+                material = client.get(f"/api/runs/{new}/materials").json()
+                assert material["cards"] == result["cards"]
+                assert client.get(f"/api/runs/{new}/sources/s1").text == raw
+                latest = new
+            assert len(calls) == 2
+            assert client.post(f"/api/research/{parent}/followup", json={"request_id":"stale", "text":"继续"}).status_code == 409
+            turns = client.get(f"/api/conversations/{parent}").json()
+            assert turns["total"] == 3 and turns["latest_run_id"] == latest
+            assert len(client.get("/api/conversations").json()) == 1
+            assert "read_research_history" in calls[0].tool_schemas[0]
+            assert "⟦第1轮·c1⟧" in str(calls[0].seen[0])
+    finally:
+        worker.request_stop()
+        wt.join(timeout=5)
     assert hashes == {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                       for p in store._dir(parent).iterdir() if p.is_file()}
 
@@ -156,28 +161,37 @@ def test_followup_bad_coverage_keeps_body_and_reports_missing_metadata(tmp_path,
         return original(query, requirements, model_call=script, **kwargs)
 
     monkeypatch.setattr(research, "run_minimal_research", run)
-    with TestClient(web.app) as client:
-        response = client.post(f"/api/research/{parent}/followup",
-                               json={"request_id": "coverage-unreported", "text": "解释日志保留政策"})
-        assert response.status_code == 202
-        run_id = response.json()["run_id"]
-        _wait_done(client, run_id)
-        result = client.get(f"/api/runs/{run_id}/simple").json()
-        rows = [json.loads(line) for line in client.get(f"/api/runs/{run_id}/events").text.splitlines()]
-        finishes = [e for e in rows if e["type"] == "subagent_tool_call"
-                    and e.get("tool") == "finish_research" and e.get("phase") == "done"]
-        assert len(finishes) == 1 and finishes[0]["ok"] is True
-        assert len(result["cards"]) == 1, "错编号不能丢掉已保存材料"
-        terminal = next(e for e in rows if e["type"] == "research_status" and e["phase"] == "finished")
-        assert terminal["coverage"] == result["research_coverage"]
-        assert terminal["coverage_reasons"] == result["coverage_reasons"]
-        assert terminal["gaps"] == result["gaps"]
-        assert result["draft"] == "历史材料记载日志保留 43 天 [c1]。"
-        assert result["delivery_status"] == "delivered" and not result["draft_rejected"]
-        assert result["research_coverage"] == {"followup": "unanswered", "inherited-1": "unanswered"}
-        assert all("未报告" in " ".join(reasons) for reasons in result["coverage_reasons"].values())
-        assert len(scripts[0].seen) == len(result["calls"]) == 2, "元信息错误不额外请求修复"
-        expected_stop = "finished" if mode == "normal" else "call_budget+wrapup"
-        assert result["stop_reason"] == expected_stop
+    import threading
+    from dra.worker.service import Worker, WorkerSettings
+    worker = Worker(database, store, WorkerSettings(concurrency=1, heartbeat_interval=0.05))
+    wt = threading.Thread(target=worker.run, daemon=True)
+    wt.start()
+    try:
+        with TestClient(web.app) as client:
+            response = client.post(f"/api/research/{parent}/followup",
+                                   json={"request_id": "coverage-unreported", "text": "解释日志保留政策"})
+            assert response.status_code == 202
+            run_id = response.json()["run_id"]
+            _wait_done(client, run_id)
+            result = client.get(f"/api/runs/{run_id}/simple").json()
+            rows = [json.loads(line) for line in client.get(f"/api/runs/{run_id}/events").text.splitlines()]
+            finishes = [e for e in rows if e["type"] == "subagent_tool_call"
+                        and e.get("tool") == "finish_research" and e.get("phase") == "done"]
+            assert len(finishes) == 1 and finishes[0]["ok"] is True
+            assert len(result["cards"]) == 1, "错编号不能丢掉已保存材料"
+            terminal = next(e for e in rows if e["type"] == "research_status" and e["phase"] == "finished")
+            assert terminal["coverage"] == result["research_coverage"]
+            assert terminal["coverage_reasons"] == result["coverage_reasons"]
+            assert terminal["gaps"] == result["gaps"]
+            assert result["draft"] == "历史材料记载日志保留 43 天 [c1]。"
+            assert result["delivery_status"] == "delivered" and not result["draft_rejected"]
+            assert result["research_coverage"] == {"followup": "unanswered", "inherited-1": "unanswered"}
+            assert all("未报告" in " ".join(reasons) for reasons in result["coverage_reasons"].values())
+            assert len(scripts[0].seen) == len(result["calls"]) == 2, "元信息错误不额外请求修复"
+            expected_stop = "finished" if mode == "normal" else "call_budget+wrapup"
+            assert result["stop_reason"] == expected_stop
+    finally:
+        worker.request_stop()
+        wt.join(timeout=5)
         # 历史重读与终态接口采用同一份已保存结果。
         assert json.loads((store._dir(run_id) / "simple.json").read_text()) == result
