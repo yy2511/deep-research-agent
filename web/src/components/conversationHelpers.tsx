@@ -342,6 +342,9 @@ export function activityState(view: RunView): { text: string; live: boolean } | 
     t.role !== "subagent" && !t.delegationId && !t.parentCallId);
   const runningTool = tools.find((t) => t.phase === "running");
   if (ended) return null;
+  if (view.simple?.phase === "queued") {
+    return { text: "排队中 · 前方任务完成后自动开始（取消排队后退回本次额度）", live: true };
+  }
   if (view.simple?.phase === "finished") {
     // 研究阶段已收工、结果还没落盘：真话是"正在核查/整理结果"。
     return { text: "研究已收工，正在整理结果…", live: true };

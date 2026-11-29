@@ -5,7 +5,7 @@ import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
 import {RunSkills} from './SkillsPanel';
 import {getJSON,postJSON} from '../api';
-import type {DelegationView,RunView,SimpleCard,SimpleSource,EvidenceQuote,ToolCall,UsageAttempt,PlanItemView} from '../types';
+import type {AttemptSummary,DelegationView,RunView,SimpleCard,SimpleSource,EvidenceQuote,ToolCall,UsageAttempt,PlanItemView} from '../types';
 import {cardCall,modelRecordKey,numberText,processRows,processSegments,statusName,usageSummary,type ProcessRow} from '../conversationModel';
 import {answerWithCitations,buildRunIndex,toolFacts,toolStatus,activityState} from './conversationHelpers';
 import {toolCallLabel,STOP_LABEL,COVERAGE_LABEL} from '../displayLabels';
@@ -17,12 +17,12 @@ import {EvidenceJudgment} from './EvidenceJudgment';
 import {cardQuotes} from '../evidenceQuotes';
 import {ArtifactFiles} from './ArtifactFiles';
 import {ExecutionDetails} from './ExecutionDetails';
-import {runOutcome} from './runStatusView';
+import {isActiveRunStatus,runOutcome,runStatusView} from './runStatusView';
 import {durationText} from '../format';
 import {ChevronDown,ChevronRight,ArrowLeft,ArrowUpRight,BookOpen,Brain,Check,GitBranch,Search,Terminal,X,Info,Square,TriangleAlert,Circle,Minus} from 'lucide-react';
 
 type Tab='conversation'|'evidence'|'records';
-interface Turn {run_id:string;turn_index?:number;query:string;status:string;conversation_id?:string;finished_at?:number;config_summary?:{source_mode?:string};}
+interface Turn {run_id:string;turn_index?:number;query:string;status:string;conversation_id?:string;finished_at?:number;attempt_no?:number;retry_of_run_id?:string|null;can_retry?:boolean;free_retry_available?:boolean;is_current_attempt?:boolean;attempts?:AttemptSummary[];error?:string|null;config_summary?:{source_mode?:string};}
 interface Navigation {tab:Tab;card:string|null;agent:string|null;source:boolean;quoteIndex?:number;call:string|null;recordTab:string;scope:string;back?:Omit<Navigation,'back'>;}
 interface SavedUI {nav:Navigation;expanded:Record<string,boolean>;scroll:Record<string,number>;}
 const saved=new Map<string,SavedUI>();
@@ -297,7 +297,7 @@ function PlanList({view}:{view:RunView}) {
  </>;
 }
 
-export function ConversationWorkspace({view:original,runId,canSend=false,onSend,onOpenRun,onFollowupStarted,status,showRecords=true,readOnly,readOnlyAction}:{view:RunView;runId:string|null;mode?:'clean'|'debug';canSend?:boolean;onSend?:(id:string,text:string)=>Promise<void>;onOpenRun?:(id:string,status?:string)=>void;onFollowupStarted?:(id:string)=>void;
+export function ConversationWorkspace({view:original,runId,canSend=false,onSend,onRetry,onOpenRun,onFollowupStarted,status,showRecords=true,readOnly,readOnlyAction}:{view:RunView;runId:string|null;mode?:'clean'|'debug';canSend?:boolean;onSend?:(id:string,text:string)=>Promise<void>;onRetry?:(runId:string)=>Promise<void>;onOpenRun?:(id:string,status?:string)=>void;onFollowupStarted?:(id:string)=>void;
  /** 顶栏右侧：研究状态与停止按钮。 */
  status?:ReactNode;
  /** 公开示例（#47）：只能看，不显示追问、继续研究和发消息的入口。服务端同样拒绝这些操作。 */
@@ -311,6 +311,8 @@ export function ConversationWorkspace({view:original,runId,canSend=false,onSend,
  const [turns,setTurns]=useState<Turn[]>([]),[latest,setLatest]=useState(runId),[meta,setMeta]=useState<Turn|null>(null);
  const [materials,setMaterials]=useState<{cards:SimpleCard[];sources:SimpleSource[]}|null>(null),[loadError,setLoadError]=useState(''),[materialsError,setMaterialsError]=useState('');
  const [continueError,setContinueError]=useState(''),[continuing,setContinuing]=useState(false);
+ const [retryError,setRetryError]=useState(''),[retrying,setRetrying]=useState(false);
+ const retryKeyRef=useRef<{runId:string;key:string}|null>(null);
  const nav=ui.nav;
  const scroll=useRef<HTMLDivElement>(null),current=useRef(ui);current.current=ui;
  const [search,setSearch]=useState('');
@@ -351,28 +353,57 @@ export function ConversationWorkspace({view:original,runId,canSend=false,onSend,
  const openAgent=(id:string)=>setUI(s=>({...s,nav:{...s.nav,agent:id,card:null,source:false}}));
  const openOrigin=(id:string,cardId:string)=>{rememberScroll();const old=saved.get(id)??blank();saved.set(id,{...old,nav:{...old.nav,tab:'evidence',card:cardId,source:false,agent:null,back:undefined}});onOpenRun?.(id)};
  const back=()=>{if(nav.back){const previous=nav.back;navigate({...previous,back:undefined})}else navigate({source:false,agent:null,card:null,tab:'conversation'})};
- const turnNo=meta?.turn_index??1,isLatest=latest===runId;
- const canFollowup=!readOnly&&ended&&isLatest&&!!meta&&!view.replayOnly&&!['running','preparing'].includes(meta.status);
+ const effectiveMeta=meta??(original.runMeta?{...original.runMeta,run_id:runId??'',query:original.runMeta.query??'',status:original.runMeta.status??'done'}:null);
+ const attempts=effectiveMeta?.attempts??[];
+ const isSupersededAttempt=effectiveMeta?.is_current_attempt===false;
+ const turnNo=effectiveMeta?.turn_index??1,isLatest=latest===runId&&!isSupersededAttempt;
+ const isQueued=live&&view.simple?.phase==='queued';
+ const isInterrupted=ended&&(effectiveMeta?.status==='interrupted'||view.banner?.kind==='interrupted');
+ const canRetry=!readOnly&&ended&&!view.replayOnly&&Boolean(effectiveMeta?.can_retry);
+ const freeRetry=Boolean(effectiveMeta?.free_retry_available);
+ const retryLabel=freeRetry?'免费重新执行':'重新执行（消耗 1 次今日额度）';
+ const canFollowup=!readOnly&&ended&&isLatest&&!!effectiveMeta&&!view.replayOnly&&!isActiveRunStatus(effectiveMeta.status)&&effectiveMeta.status!=='preparing';
  async function send(id:string,text:string){if(canFollowup&&runId){const res=await postJSON<{run_id:string}>(`/api/research/${runId}/followup`,{request_id:id,text},AbortSignal.timeout(20000));if(mounted.current)onFollowupStarted?.(res.run_id)}else if(canSend&&onSend)await onSend(id,text);else throw new Error('这一轮暂时不接收消息')}
  async function continueFromClues(){setContinuing(true);setContinueError('');try{await send(crypto.randomUUID(),'请基于已经找到的线索继续研究，完成原来的问题。')}catch(e){setContinueError(e instanceof Error?e.message:'没能继续，请稍后重试')}finally{if(mounted.current)setContinuing(false)}}
+ async function retryCurrentRun(){
+  if(!canRetry||!runId||retrying)return;
+  setRetrying(true);setRetryError('');
+  try{
+   if(onRetry){
+    await onRetry(runId);
+   }else{
+    const key=retryKeyRef.current?.runId===runId?retryKeyRef.current.key:crypto.randomUUID();
+    retryKeyRef.current={runId,key};
+    const res=await postJSON<{run_id:string}>(`/api/research/${runId}/retry`,{idempotency_key:key},AbortSignal.timeout(20000));
+    retryKeyRef.current=null;
+    if(mounted.current)onFollowupStarted?.(res.run_id);
+   }
+  }catch(e){
+   if(mounted.current)setRetryError(e instanceof Error?e.message:'重新执行请求失败，请稍后重试');
+  }finally{
+   if(mounted.current)setRetrying(false);
+  }
+ }
  // 停止或未交付时，后端的 report.md 只是一份状态说明，不当作回答显示。
- const cancelled=view.simple?.stopReason==='cancelled';
- const noDeliverable=cancelled||view.simple?.delivery==='failed';
+ const cancelled=view.simple?.stopReason==='cancelled'||view.banner?.kind==='cancelled';
+ const noDeliverable=cancelled||view.simple?.delivery==='failed'||isInterrupted;
  const answer=!view.simple?.draftRejected?(view.simple?.draft||(noDeliverable?'':view.reportMd)):'';
  const pane=nav.tab==='conversation'&&(card||agent)&&!nav.source;
  const activity=activityState(view);
- const outcome=runOutcome(view);
- const title=meta?.query??view.simple?.query??view.simple?.effectiveQuery??(runId?'研究':'演示研究');
+ const outcome=runOutcome(effectiveMeta?.status==='interrupted'&&view.banner?.kind!=='interrupted'?{...view,banner:{kind:'interrupted',text:'已中断'}}:view);
+ const title=effectiveMeta?.query??view.simple?.query??view.simple?.effectiveQuery??(runId?'研究':'演示研究');
  const stopNote=view.simple?.stopReason&&!['finished','cancelled'].includes(view.simple.stopReason)?STOP_LABEL[view.simple.stopReason]?.text??view.simple.stopReason:'';
- const metaParts=[cards.length?`保存了 ${cards.length} 条证据`:'',view.startedAtMs!==undefined&&view.endedAtMs!==undefined?`用时 ${durationText(view.endedAtMs-view.startedAtMs)}`:'',stopNote].filter(Boolean);
+ const metaParts=[effectiveMeta?.attempt_no&&effectiveMeta.attempt_no>1?`第 ${effectiveMeta.attempt_no} 次尝试`:'',cards.length?`保存了 ${cards.length} 条证据`:'',view.startedAtMs!==undefined&&view.endedAtMs!==undefined?`用时 ${durationText(view.endedAtMs-view.startedAtMs)}`:'',stopNote].filter(Boolean);
  const planItems=plan?.items??[];
  const tabLabels:Record<Tab,string>={conversation:'对话',evidence:'证据',records:'运行记录'};
  const visibleTabs:Tab[]=showRecords?['conversation','evidence','records']:['conversation','evidence'];
+ const currentAttempt=attempts.find(a=>a.is_current);
  return <RunIdentity.Provider value={runId}><div className='cw-workspace'>
  <header className='cw-toolbar'>
   <div className='cw-title' title={title}>{title}</div>
   <nav aria-label='研究视图' className='tabs'>{visibleTabs.map(tab=><button key={tab} className='tab' aria-current={nav.tab===tab?'page':undefined} onClick={()=>navigate({tab,source:false,back:undefined})}>{tabLabels[tab]}{tab==='evidence'&&cards.length>0&&<span className='tab-count'>{cards.length}</span>}</button>)}</nav>
-  {turns.length>1&&<label className='cw-round'><span className='sr-only'>当前查看轮次</span><select aria-label='当前查看轮次' value={runId??''} onChange={e=>{const t=turns.find(t=>t.run_id===e.target.value);if(t)onOpenRun?.(t.run_id,t.status)}}>{turns.map(t=><option key={t.run_id} value={t.run_id}>第 {t.turn_index??1} 轮 · {t.query.slice(0,25)}</option>)}</select></label>}
+  {turns.length>1&&<label className='cw-round'><span className='sr-only'>当前查看轮次</span><select aria-label='当前查看轮次' value={turns.some(t=>t.run_id===runId)?(runId??''):(turns.find(t=>(t.turn_index??1)===turnNo)?.run_id??runId??'')} onChange={e=>{const t=turns.find(t=>t.run_id===e.target.value);if(t)onOpenRun?.(t.run_id,t.status)}}>{turns.map(t=><option key={t.run_id} value={t.run_id}>第 {t.turn_index??1} 轮 · {t.query.slice(0,25)}</option>)}</select></label>}
+  {attempts.length>1&&<label className='cw-round'><span className='sr-only'>当前查看尝试</span><select aria-label='当前查看尝试' value={runId??''} onChange={e=>{const a=attempts.find(x=>x.run_id===e.target.value);if(a)onOpenRun?.(a.run_id,a.status)}}>{attempts.map(a=><option key={a.run_id} value={a.run_id}>第 {a.attempt_no} 次尝试 · {runStatusView(a.status).label}</option>)}</select></label>}
   <span className='spacer'/>
   {status}
  </header>
@@ -382,7 +413,7 @@ export function ConversationWorkspace({view:original,runId,canSend=false,onSend,
  {nav.source&&selectedQuote&&runId?<div className='cw-source-wide'><button className='cw-link' onClick={()=>navigate({source:false})}><ArrowLeft size={14}/>返回证据</button><h1>{sources.find(s=>s.ref===selectedQuote.source_ref)?.title??selectedQuote.source_title}</h1><SourceText key={`${selectedQuote.source_ref}:${selectedQuote.location}`} runId={runId} card={selectedQuote} wide/></div>
  :nav.tab==='conversation'?<div className='cw-reading'>
   {turns.filter(t=>(t.turn_index??1)<turnNo).map(t=><button className='cw-old-round' key={t.run_id} onClick={()=>onOpenRun?.(t.run_id,t.status)}><span>第 {t.turn_index??1} 轮 · {t.query}</span><ArrowUpRight size={14}/></button>)}
-  <div className='cw-user-question'>{turnNo>1&&<small>第 {turnNo} 轮</small>}<p>{meta?.query??view.simple?.query??view.simple?.effectiveQuery??'研究进行中'}</p></div>
+  <div className='cw-user-question'>{turnNo>1&&<small>第 {turnNo} 轮</small>}<p>{effectiveMeta?.query??view.simple?.query??view.simple?.effectiveQuery??'研究进行中'}</p></div>
   {ended&&<div className='run-meta'>
    <span className={`run-state run-state-${outcome.tone}`}>{outcome.tone==='ok'?<Check size={15}/>:outcome.tone==='stopped'?<Square size={11} fill='currentColor'/>:outcome.tone==='neutral'?null:<TriangleAlert size={14}/>}{outcome.label}</span>
    {metaParts.length>0&&<span>{metaParts.join(' · ')}</span>}
@@ -402,18 +433,29 @@ export function ConversationWorkspace({view:original,runId,canSend=false,onSend,
   {ended&&tasks.length>0&&<Fold id='agents' expanded={ui.expanded} toggle={toggle} className='cw-process' label={<span className='cw-process-title'>子任务 · {tasks.length} 个</span>}>{tasks.map(d=><button className='cw-agent-link' key={d.id} onClick={()=>openAgent(d.id)}><GitBranch size={14}/><span>{d.goal}</span><small>{statusName(d.status)} · {d.cardCount} 条证据</small></button>)}</Fold>}
   {live&&<p className='cw-activity'><span className='lamp lamp-current'/>{activity?.text??'正在处理…'}</p>}
   <FailedToolCalls view={view} expanded={ui.expanded} toggle={toggle} onCall={onCall}/>
-  {(view.banner&&view.banner.kind!=='done'&&!(ended&&view.simple))&&<p className='cw-notice'>{view.banner.text}</p>}
+  {(view.banner&&!['done','interrupted'].includes(view.banner.kind)&&!(ended&&view.simple))&&<p className='cw-notice'>{view.banner.text}</p>}
   {view.simple?.scopeHistory?.at(-1)&&<p className='cw-notice'><strong>研究范围已调整：</strong>{view.simple.scopeHistory.at(-1)!.goal}<br/><small>{view.simple.scopeHistory.at(-1)!.reason}</small></p>}
   {view.inputError&&<p className='cw-warning'>{view.inputError}</p>}
   {view.simple?.draftRejected&&<p className='cw-warning'>{view.simple.draftRejectedNote??'回答没有通过引用检查，所以没有发布。'}</p>}
   {answer&&!view.simple?.draftRejected&&<article className='cw-answer cw-markdown' id='simple-answer'>{answerWithCitations(answer,buildRunIndex(view),nav.card,openCard)}</article>}
-  {ended&&!answer&&!view.simple?.draftRejected&&<section className='card cw-no-answer'>
-   <strong>这次没有写出回答</strong>
-   <p>{view.simple?.stopReason==='cancelled'?'研究在写回答之前就停下了。':view.simple?.stopReason?`原因：${STOP_LABEL[view.simple.stopReason]?.text??view.simple.stopReason}。`:''}已经找到的证据和读过的来源都保留着，可以先看看，也可以让它基于已有线索继续。</p>
+  {isInterrupted&&<section className='card cw-no-answer cw-interrupted-card' role='status'>
+   <strong>后台研究进程意外中断，已保存的证据卡仍可查看</strong>
+   <p>{effectiveMeta?.error&&effectiveMeta.error!=='后台研究进程意外中断，已保存的证据卡仍可查看'?`${effectiveMeta.error}。`:''}{canRetry?(freeRetry?'本次为平台意外中断，首次重新执行不消耗今日额度。':'你可以重新执行本轮研究，或直接查看已保存的证据材料。'):'已保存的证据和读过的来源均已保留。'}</p>
    <div className='card-actions'>
-    {canFollowup&&<button className='btn btn-primary' disabled={continuing} onClick={()=>void continueFromClues()}>{continuing?'正在开始…':'基于已有线索继续'}</button>}
+    {canRetry&&<button className='btn btn-primary' disabled={retrying} onClick={()=>void retryCurrentRun()}>{retrying?'正在提交…':retryLabel}</button>}
     {cards.length>0&&<button className='btn' onClick={()=>navigate({tab:'evidence'})}>查看 {cards.length} 条证据</button>}
    </div>
+   {retryError&&<p className='cw-warning' role='alert'>{retryError}</p>}
+  </section>}
+  {!isInterrupted&&ended&&!answer&&!view.simple?.draftRejected&&<section className='card cw-no-answer'>
+   <strong>这次没有写出回答</strong>
+   <p>{view.banner?.kind==='cancelled'&&view.banner.text.includes('额度已退回')?'排队已取消，本次研究额度已退回。':view.simple?.stopReason==='cancelled'||view.banner?.kind==='cancelled'?'研究在写回答之前就停下了。':view.simple?.stopReason?`原因：${STOP_LABEL[view.simple.stopReason]?.text??view.simple.stopReason}。`:''}已经找到的证据和读过的来源都保留着，可以先看看，也可以让它基于已有线索继续。</p>
+   <div className='card-actions'>
+    {canRetry&&<button className='btn btn-primary' disabled={retrying} onClick={()=>void retryCurrentRun()}>{retrying?'正在提交…':retryLabel}</button>}
+    {canFollowup&&<button className={`btn${canRetry?'':' btn-primary'}`} disabled={continuing} onClick={()=>void continueFromClues()}>{continuing?'正在开始…':'基于已有线索继续'}</button>}
+    {cards.length>0&&<button className='btn' onClick={()=>navigate({tab:'evidence'})}>查看 {cards.length} 条证据</button>}
+   </div>
+   {retryError&&<p className='cw-warning' role='alert'>{retryError}</p>}
    {continueError&&<p className='cw-warning'>{continueError}</p>}
   </section>}
   <ArtifactFiles runId={runId} artifacts={view.simple?.draftRejected||view.simple?.stopReason==='cancelled'?[]:view.simple?.artifacts??[]} errors={view.simple?.artifactErrors??[]}/>
@@ -426,7 +468,7 @@ export function ConversationWorkspace({view:original,runId,canSend=false,onSend,
   })}</details>}
   {!cancelled&&(view.simple?.warnings??[]).filter(w=>!(view.simple?.gaps??[]).some(g=>w===`未解决缺口：${g}`)).map((w,i)=><p key={i} className='cw-warning'>{w}</p>)}
   {ended&&runId&&<RunSkills key={runId} runId={runId} view={view}/>}
-  {ended&&answer&&<FeedbackLinks className='cw-feedback' query={meta?.query} finishedAt={meta?.finished_at}/>}
+  {ended&&answer&&<FeedbackLinks className='cw-feedback' query={effectiveMeta?.query} finishedAt={effectiveMeta?.finished_at}/>}
  </div>:nav.tab==='evidence'?<div className='cw-evidence-workspace'><div className='cw-evidence-list' ref={node=>{if(node)node.scrollTop=current.current.scroll['evidence:list']??0}} onScroll={e=>{current.current.scroll['evidence:list']=e.currentTarget.scrollTop}}>
   <label className='search-field'><Search size={15}/><input aria-label='搜索证据' placeholder='搜索结论、原文或来源' value={search} onChange={e=>setSearch(e.target.value)}/></label>
   {cards.filter(c=>`${c.claim} ${cardQuotes(c).map(q=>`${q.quote} ${q.source_title}`).join(' ')}`.toLowerCase().includes(search.toLowerCase())).map(c=><button key={c.card_id} className='evidence-item' aria-pressed={c.card_id===nav.card} onClick={()=>openCard(c.card_id)}>
@@ -444,9 +486,11 @@ export function ConversationWorkspace({view:original,runId,canSend=false,onSend,
  </div>
  {nav.tab==='conversation'&&readOnly&&<footer className='cw-bottom'><div className='cw-input-area'><p className='cw-history-notice cw-readonly-notice'>这是公开示例，只能查看。{readOnlyAction}</p></div></footer>}
  {nav.tab==='conversation'&&!readOnly&&<footer className='cw-bottom'><div className='cw-input-area'>
-  {!isLatest&&<p className='cw-history-notice'>正在看之前的一轮。<button className='cw-link' onClick={()=>latest&&onOpenRun?.(latest,turns.find(t=>t.run_id===latest)?.status)}>回到最新一轮继续提问</button></p>}
-  {view.replayOnly&&<p className='cw-history-notice'>当前为只读快放。<button className='cw-link' onClick={()=>runId&&onOpenRun?.(runId,meta?.status)}>打开研究结果以继续提问</button></p>}
-  <ResearchComposer key={key} draftKey={key} purpose={ended?'followup':'steer'} canSend={isLatest&&(canSend||canFollowup)} state={view.inputState} messages={view.userMessages} onSend={send}/>
+  {isSupersededAttempt&&<p className='cw-history-notice'>正在看第 {effectiveMeta?.attempt_no??1} 次历史尝试。{currentAttempt&&<button className='cw-link' onClick={()=>onOpenRun?.(currentAttempt.run_id,currentAttempt.status)}>回到最新尝试</button>}</p>}
+  {!isSupersededAttempt&&!isLatest&&<p className='cw-history-notice'>正在看之前的一轮。<button className='cw-link' onClick={()=>latest&&onOpenRun?.(latest,turns.find(t=>t.run_id===latest)?.status)}>回到最新一轮继续提问</button></p>}
+  {view.replayOnly&&<p className='cw-history-notice'>当前为只读快放。<button className='cw-link' onClick={()=>runId&&onOpenRun?.(runId,effectiveMeta?.status)}>打开研究结果以继续提问</button></p>}
+  {isQueued?<p className='cw-history-notice' role='status'>排队中 · 前方任务完成后自动开始，开始执行后可在此补充研究要求。</p>
+   :<ResearchComposer key={key} draftKey={key} purpose={ended?'followup':'steer'} canSend={isLatest&&(canSend||canFollowup)} state={view.inputState} messages={view.userMessages} onSend={send}/>}
  </div></footer>}
  </div></RunIdentity.Provider>;
 }

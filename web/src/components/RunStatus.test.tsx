@@ -15,6 +15,15 @@ describe("研究状态", () => {
     expect(render(initialView())).toBe("");
   });
 
+  it("排队中显示排队状态与取消排队，不虚报研究用时", () => {
+    const view: RunView = { ...initialView(), startedAtMs: 1000, simple: { mode: "simple", phase: "queued" } };
+    const html = render(view, { canCancel: true });
+    expect(html).toContain("排队中");
+    expect(html).not.toContain("1 分 12 秒");
+    expect(html).toContain("取消排队");
+    expect(html).toContain("退回本次额度");
+  });
+
   it("进行中显示用时，可以停止", () => {
     const view = { ...initialView(), startedAtMs: 1000 };
     const html = render(view, { canCancel: true });

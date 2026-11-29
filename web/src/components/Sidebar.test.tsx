@@ -18,7 +18,10 @@ function renderHistoryItem(status: string, showReplay = false): string {
 
 describe("Sidebar run status", () => {
   it.each([
+    ["queued", "lamp-pending", "排队中"],
     ["running", "lamp-current", "研究中"],
+    ["cancelling", "lamp-warning", "停止中"],
+    ["interrupted", "lamp-warning", "已中断"],
     ["done", "lamp-done", "已完成"],
     ["partial", "lamp-warning", "部分完成"],
     ["cancelled", "lamp-cancelled", "已停止"],
@@ -29,6 +32,11 @@ describe("Sidebar run status", () => {
     ["__proto__", "lamp-pending", "__proto__"],
   ] as const)("status=%s 映射为 %s / %s", (status, lamp, label) => {
     expect(runStatusView(status)).toEqual({ lamp, label });
+  });
+
+  it("排队中与停止中不显示历史快放按钮", () => {
+    expect(renderHistoryItem("queued", true)).not.toContain("快放研究过程");
+    expect(renderHistoryItem("cancelling", true)).not.toContain("快放研究过程");
   });
 
   it.each([

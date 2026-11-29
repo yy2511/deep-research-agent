@@ -105,28 +105,59 @@ export async function probeSession(): Promise<void> {
   } catch { /* 网络断开由连接提示处理 */ }
 }
 
+export function streamUrl(runId: string, afterSeq = -1): string {
+  const base = `/api/research/${runId}/stream?compact=true`;
+  return afterSeq >= 0 ? `${base}&after_seq=${afterSeq}` : base;
+}
+
 export function openStream(
-  runId: string, onEvent: (e: any) => void, onDrop: () => void
+  runId: string,
+  onEvent: (e: any) => void,
+  onDrop: () => void,
+  opts: { initialAfterSeq?: number; reconnectDelayMs?: number } = {},
 ): () => void {
-  const es = new EventSource(`/api/research/${runId}/stream?compact=true`);
+  let lastSeq = opts.initialAfterSeq ?? -1;
+  const delayMs = opts.reconnectDelayMs ?? 1000;
+  let closed = false;
   let gotEnd = false;
-  es.onmessage = (msg) => {
-    const evt = JSON.parse(msg.data);
-    onEvent(evt);
-    if (evt.type === "end") {
-      gotEnd = true;
-      es.close();
-    }
+  let es: EventSource | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const connect = () => {
+    if (closed || gotEnd) return;
+    const current = new EventSource(streamUrl(runId, lastSeq));
+    es = current;
+    current.onmessage = (msg) => {
+      if (closed || es !== current) return;
+      const evt = JSON.parse(msg.data);
+      if (typeof evt.seq === "number" && evt.seq > lastSeq) {
+        lastSeq = evt.seq;
+      }
+      onEvent(evt);
+      if (evt.type === "end") {
+        gotEnd = true;
+        current.close();
+      }
+    };
+    current.onerror = () => {
+      if (closed || gotEnd || es !== current) return;
+      current.close();
+      es = null;
+      onDrop();
+      // EventSource 看不到状态码：顺带确认是不是登录失效（失效时回到登录页）。
+      void probeSession();
+      // 携带已收到的最大 seq 主动重连，即使反向代理剥掉了 Last-Event-ID 也不重复拉旧事件。
+      timer = setTimeout(connect, delayMs);
+    };
   };
-  es.onerror = () => {
-    if (gotEnd) return;   // 我们自己 close() 触发的收尾错误，不是真掉线
-    onDrop();
-    // EventSource 看不到状态码：顺带确认是不是登录失效（失效时回到登录页）。
-    void probeSession();
-    // 未收到 end 就掉线：不主动 close，交给 EventSource 自身重连
-    // （服务端补发 backlog + reducer 按 seq 去重兜底，见 Task 6）
+
+  connect();
+  return () => {
+    closed = true;
+    if (timer !== null) clearTimeout(timer);
+    es?.close();
+    es = null;
   };
-  return () => es.close();
 }
 
 export function replay(

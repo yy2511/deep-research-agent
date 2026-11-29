@@ -1,5 +1,5 @@
 import { type EventTypeName } from "./events.gen";
-import type { DelegationView,LeadMessage,LlmCall,ResearchInputSnapshot,ResearchScope,ResearchUserMessage,RunView,SimpleRunView,TimelineItem,ToolCall } from "./types";
+import type { AttemptSummary,DelegationView,LeadMessage,LlmCall,ResearchInputSnapshot,ResearchScope,ResearchUserMessage,RunView,SimpleRunView,TimelineItem,ToolCall } from "./types";
 
 /** HTTP 回执、SSE 与磁盘快照共享归并；迟到的 queued/open 不能覆盖较新状态。 */
 export function mergeResearchInput(v: RunView, snapshot: ResearchInputSnapshot): RunView {
@@ -58,6 +58,17 @@ export interface SimplePayload {
 
 export interface RunMeta {
   status?: string;
+  platform_status?: string;
+  query?: string;
+  conversation_id?: string;
+  turn_index?: number;
+  attempt_no?: number;
+  retry_of_run_id?: string | null;
+  can_retry?: boolean;
+  free_retry_available?: boolean;
+  is_current_attempt?: boolean;
+  attempts?: AttemptSummary[];
+  error?: string | null;
   started_at?: number;
   finished_at?: number;
   report_md?: string;
@@ -165,7 +176,9 @@ export function planOpen(
   meta: RunMeta | null,
   opts: { hasEvents?: boolean } = {},
 ): OpenPlan {
-  if (meta?.status === "running") return { kind: "live", runId };
+  if (meta?.status === "queued" || meta?.status === "running" || meta?.status === "cancelling") {
+    return { kind: "live", runId };
+  }
   if (meta?.replay_compatible === false) {
     // 旧事件协议不可回放：仍然打开它的结果，并说清"没有过程记录"。
     return { kind: "result-only", runId, reason: meta?.replay_error || "旧事件协议不可回放" };
@@ -392,8 +405,32 @@ const HANDLERS: Record<EventTypeName, Handler> = {
     return {...v, timeline:[...v.timeline,{t:"llm",call,atMs:at}]};
   },
   report_md: (v, e) => ({ ...v, reportMd: e.markdown }),
-  error: (v, e, at) => note({ ...v, endedAtMs: at, banner: { kind: "error", text: e.message ?? "未知错误" } }, "error", at, e),
-  cancelled: (v, e, at) => note({ ...v, endedAtMs: at, banner: { kind: "cancelled", text: "已取消（部分过程与证据已保留）" } }, "cancelled", at, e),
+  error: (v, e, at) => {
+    const isInterrupted = e.code === "interrupted" || e.status === "interrupted";
+    const defaultMsg = isInterrupted ? "后台研究进程意外中断，已保存的证据卡仍可查看" : "未知错误";
+    return note(
+      { ...v, endedAtMs: at, banner: { kind: isInterrupted ? "interrupted" : "error", text: e.message ?? defaultMsg } },
+      "error",
+      at,
+      e,
+    );
+  },
+  cancelled: (v, e, at) => {
+    const queuedCancel = v.simple?.phase === "queued";
+    return note(
+      {
+        ...v,
+        endedAtMs: at,
+        banner: {
+          kind: "cancelled",
+          text: queuedCancel ? "已取消排队，本次研究额度已退回" : "已取消（部分过程与证据已保留）",
+        },
+      },
+      "cancelled",
+      at,
+      e,
+    );
+  },
   end: (v, _e, at) => closeResearchInput({ ...v, stage: "done", endedAtMs: v.endedAtMs ?? at }),
   json_retry: (v) => v,
   // 单 Lead 最小闭环：只展示它自己的进度与四状态，不派生任何 Worker 叙事。
@@ -406,6 +443,7 @@ const HANDLERS: Record<EventTypeName, Handler> = {
     evidenceRevision:(v.simple?.evidenceRevision??0)+1}}),
   research_status: (v, e, at) => {
     const prev = v.simple;
+    const wasQueued = prev?.phase === "queued";
     const running = e.phase !== "finished";
     const next = {
       ...prev,
@@ -424,11 +462,12 @@ const HANDLERS: Record<EventTypeName, Handler> = {
       gaps: e.gaps ?? prev?.gaps,
       warnings: e.warnings ?? prev?.warnings,
     };
+    const baseView = wasQueued && e.phase && e.phase !== "queued" ? { ...v, startedAtMs: at } : v;
     // 起始/终态事件是过程流里的一条状态行；中途的进度只更新顶栏油表，不再往流里塞行。
-    if (!running || !prev) {
-      return note({ ...v, simple: next }, "research_status", at, e);
+    if (!running || !prev || (wasQueued && e.phase !== "queued")) {
+      return note({ ...baseView, simple: next }, "research_status", at, e);
     }
-    return { ...v, simple: next };
+    return { ...baseView, simple: next };
   },
   // Lead 的真实过程说明：只按 msg_id 归并增量，不派生任何文案。
   delegation_updated: (v, e, at) => mergeDelegationEvent(v,e,at),
@@ -454,11 +493,12 @@ const HANDLERS: Record<EventTypeName, Handler> = {
 };
 
 export function reduce(v: RunView, evt: any, atMs: number): RunView {
+  const safeAt = Number.isFinite(atMs) ? atMs : Date.now();
   if (typeof evt.seq === "number") {
     if (evt.seq <= v.lastSeq) return v;
     v = { ...v, lastSeq: evt.seq };
   }
-  if (v.startedAtMs === undefined) v = { ...v, startedAtMs: atMs };
+  if (v.startedAtMs === undefined) v = { ...v, startedAtMs: safeAt };
   const h = (HANDLERS as Record<string, Handler>)[evt.type];
-  return h ? h(v, evt, atMs) : v;
+  return h ? h(v, evt, safeAt) : v;
 }

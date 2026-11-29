@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { getJSON } from "../api";
 import { Icon } from "./Icon";
-import { runStatusView } from "./runStatusView";
+import { isActiveRunStatus, runStatusView } from "./runStatusView";
 import { relativeTime } from "../format";
 import type { Showcase } from "../showcases";
 
@@ -29,15 +29,15 @@ export function RunHistoryItem({
 }) {
   const status = runStatusView(run.status);
   const replayCompatible = run.replay_compatible === true;
-  const running = run.status === "running";
+  const active = isActiveRunStatus(run.status);
   const done = run.status === "done";
-  const tone = running ? "live" : done ? "" : run.status === "failed" ? "bad" : "warn";
+  const tone = run.status === "running" || run.status === "queued" ? "live" : done ? "" : run.status === "failed" ? "bad" : "warn";
   return (
     <div className={`history-item${run.run_id === currentRunId ? " history-item-active" : ""}`}>
       <button
         className="history-item-main"
         title={!replayCompatible ? "旧版本记录：可以查看结果，不能回放过程" : run.query}
-        onClick={() => (running ? onSelectLive(run.run_id) : onSelectReplay(run.run_id, "instant"))}
+        onClick={() => (active ? onSelectLive(run.run_id) : onSelectReplay(run.run_id, "instant"))}
       >
         <span className="history-item-query">{run.query}</span>
         <span className={`history-item-meta${tone ? ` is-${tone}` : ""}`}>
@@ -48,7 +48,7 @@ export function RunHistoryItem({
           {run.turn_count && run.turn_count > 1 ? <span> · {run.turn_count} 轮</span> : null}
         </span>
       </button>
-      {showReplay && !running && replayCompatible && (
+      {showReplay && !active && replayCompatible && (
         <button className="history-item-replay icon-btn" title="按时间顺序快放研究过程" aria-label="快放研究过程"
           onClick={() => onSelectReplay(run.run_id, "paced")}><Icon name="replay" size={14} /></button>
       )}
