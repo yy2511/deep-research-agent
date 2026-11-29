@@ -153,8 +153,40 @@ export interface UsageAttempt {
  request_parameters?:Record<string,unknown>; request_messages?:Array<Record<string,unknown>>;
  request_tools?:unknown[]; io_complete?:boolean; raw_usage?:unknown; [key:string]:unknown;
 }
+export interface AttemptSummary {
+  run_id: string;
+  attempt_no: number;
+  status: string;
+  platform_status?: string;
+  delivery_status?: string | null;
+  retry_of_run_id?: string | null;
+  created_at?: number | null;
+  started_at?: number | null;
+  finished_at?: number | null;
+  error?: string | null;
+  is_current?: boolean;
+}
+
+export interface RunMetaSnapshot {
+  status?: string;
+  platform_status?: string;
+  query?: string;
+  conversation_id?: string;
+  turn_index?: number;
+  attempt_no?: number;
+  retry_of_run_id?: string | null;
+  can_retry?: boolean;
+  free_retry_available?: boolean;
+  is_current_attempt?: boolean;
+  attempts?: AttemptSummary[];
+  started_at?: number;
+  finished_at?: number;
+  error?: string | null;
+}
+
 export interface RunView { usageAttempts?:UsageAttempt[]; stage: Stage;
   replayOnly?: boolean;
+  runMeta?: RunMetaSnapshot;
   /** 自主研究的进度与结果状态。 */
   simple?: SimpleRunView; startedAtMs?: number; endedAtMs?: number;
   timeline: TimelineItem[]; reportMd?: string;
@@ -167,7 +199,7 @@ export interface RunView { usageAttempts?:UsageAttempt[]; stage: Stage;
   simpleTools?: Record<string, ToolCall>;
   /** 该运行没有可用的过程事件（旧运行只有结果）：如实说明，不伪造过程。 */
   processMissing?: string;
-  banner?: { kind: "done" | "partial" | "error" | "cancelled" | "unknown"; text: string };
+  banner?: { kind: "done" | "partial" | "error" | "cancelled" | "interrupted" | "unknown"; text: string };
   lastSeq: number }
 
 /** 一条 Lead 过程消息：msg_id 是稳定身份，text 由 append 增量拼接 / replace 覆盖。

@@ -397,3 +397,10 @@ LIMIT 1;
 - `POST /api/research/{run_id}/cancel` 与 `POST /api/research/{run_id}/messages` 接入数据库 `task_queue.cancel_task` 与 `run_messages.accept`；Web `_lifespan` 移除进程内 `mark_orphans` 与启动期沙箱孤儿扫描（迁至 `dra.worker.__main__`），`/healthz` 补充 `queued_runs` 并按 30 秒节流触发幂等 `reap_interrupted` 兜底。
 - 新增 `EventHub`（PostgreSQL 单条专用 `LISTEN dra_events` 连接扇出唤醒 + SQLite / 断线短轮询兜底），`GET /api/research/{run_id}/stream` 支持 `after_seq` 与 `Last-Event-ID`、每条落盘帧带 `id: <seq>`，覆盖 `queued` 等待态合成帧、跨 API 重启续接及 `interrupted` / 排队取消的合成收束帧。
 - `GET /api/runs`、`GET /api/conversations`、`GET /api/runs/{run_id}` 融合数据库权威状态、`attempt_no`、`retry_of_run_id`、`can_retry`、`free_retry_available` 与历史 `attempts` 列表，`research_input` 优先从 `run_messages` 投影。
+
+### 第 4 步（3-4）：前端排队、中断与重新执行及 SSE 续传（#90）
+
+- 发起研究（`POST /api/research`）与重新执行（`POST /api/research/{run_id}/retry`）携带前端生成的 UUID `idempotency_key`；网络异常原地重试复用同一 key，改词、修订路线或新开研究时重置生成新 key。
+- `planOpen`、侧边栏与轮次切换统一将 `queued / running / cancelling` 视为活跃运行接入实时 SSE 流；`queued` 期间展示“排队中 · 前方任务完成后自动开始”、提供“取消排队”按钮（提示退回额度）并隐藏运行期补充消息输入框；`cancelling` 禁用按钮并显示停止中状态。
+- `interrupted` 终态展示独立醒目提示卡片（保留证据查看入口），最新一轮按 `free_retry_available` 区分显示“免费重新执行”与“重新执行（消耗 1 次今日额度）”；`failed` 可重试轮次同步提供重新执行入口，存在多次尝试（`attempts.length > 1`）时支持切换回看历史尝试。
+- `openStream` 记录已收到的最大事件 `seq`，意外断流自动重连时携带 `?after_seq=<lastSeq>`，并对不带 `ts` 的合成控制帧做安全时间兜底，从排队进入真实执行时重置研究计时起点。

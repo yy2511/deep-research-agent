@@ -49,7 +49,7 @@ export function usageSummary(view:RunView) {
 export function cardCall(view:RunView,id:string):string|undefined {
  return Object.entries(view.simpleTools??{}).find(([,c])=>Array.isArray(c.display?.card_ids)&&c.display!.card_ids.includes(id))?.[0];
 }
-export const statusName=(s?:string|null)=>({complete:'已完成',completed:'已完成',done:'已完成',partial:'部分完成',failed:'失败',cancelled:'已取消',running:'进行中',queued:'等待中',cancel_requested:'取消中',empty:'无产出',todo:'待做',doing:'进行中',dropped:'已放弃',ok:'成功',rejected:'被拒收',timeout:'超时',preparing:'准备中'}[s??'']??s??'未记录');
+export const statusName=(s?:string|null)=>({complete:'已完成',completed:'已完成',done:'已完成',partial:'部分完成',failed:'失败',cancelled:'已取消',interrupted:'已中断',running:'进行中',queued:'排队中',cancelling:'停止中',cancel_requested:'取消中',empty:'无产出',todo:'待做',doing:'进行中',dropped:'已放弃',ok:'成功',rejected:'被拒收',timeout:'超时',preparing:'准备中'}[s??'']??s??'未记录');
 export const numberText=(n:unknown)=>typeof n==='number'?n.toLocaleString('zh-CN',{maximumFractionDigits:2}):'未知';
 
 export function modelRecordKey(view:RunView,callId:string):string|undefined {

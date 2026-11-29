@@ -11,6 +11,7 @@ import { PlanningProgress, ThinkingReview } from "./components/PlanningProgress"
 import { applyPlannerEvent, startProgress, thinkingText, type PlanProgress, type PlanStage } from "./planProgress";
 import { ShowcaseList, Sidebar } from "./components/Sidebar";
 import { RunStatus } from "./components/RunStatus";
+import { isActiveRunStatus } from "./components/runStatusView";
 import { SettingsPage, type LocalPrefs, type SettingsTab } from "./components/SettingsPage";
 import type { RunMeta, SimplePayload } from "./reducer";
 import {
@@ -162,6 +163,8 @@ function App({ account, onLogout, publicShowcases, onLogin }: {
 
   const queryRef = useRef("");
   const sourceRef = useRef(sourceSelection);
+  const startAttemptRef = useRef<{ signature: string; key: string } | null>(null);
+  const retryAttemptRef = useRef<{ runId: string; key: string } | null>(null);
   const stopStreamRef = useRef<(() => void) | null>(null);
   // 每一次"选择/加载一条运行"都是一个批次：旧批次的结果、旧 SSE 回调一律不得提交。
   // 只比较 run id 不够——A→B→A 时两次 A 的 id 相同，但视图基底已经换过。
@@ -201,10 +204,22 @@ function App({ account, onLogout, publicShowcases, onLogin }: {
     writeRunParam(id);
     // 不阻塞建流：迟到就丢弃（元数据与事件都是这条运行的，批次一致才采用）。
     getJSON<{ meta?: RunMeta; research_input?: ResearchInputSnapshot }>(`/api/runs/${id}`)
-      .then(({ research_input }) => {
+      .then(({ meta, research_input }) => {
         if (!batchRef.current.isCurrent(batch, id)) return;
-        // 活流的消息位置由 SSE 决定；元数据只补接收开关，不把用户消息提前排到工具之前。
-        if (research_input) setView(v => mergeResearchInput(v, { ...research_input, messages: [] }));
+        if (meta?.status === "cancelling") setCancelling(true);
+        setView(v => {
+          let next: RunView = meta ? { ...v, runMeta: meta } : v;
+          if (meta?.status === "queued" && next.endedAtMs === undefined && !next.simple) {
+            next = {
+              ...next,
+              startedAtMs: next.startedAtMs ?? (meta.started_at ? meta.started_at * 1000 : Date.now()),
+              simple: { mode: "simple", phase: "queued", query: meta.query },
+            };
+          }
+          // 活流的消息位置由 SSE 决定；元数据只补接收开关，不把用户消息提前排到工具之前。
+          if (research_input) next = mergeResearchInput(next, { ...research_input, messages: [] });
+          return next;
+        });
       })
       .catch(() => { /* 元数据拿不到不影响研究；模式仍可由事件判定 */ });
     // 闭包捕获本次 batch；已关闭的旧流仍可能有排队回调。
@@ -214,7 +229,8 @@ function App({ account, onLogout, publicShowcases, onLogin }: {
       (e) => {
         if (!batchRef.current.isCurrent(batch, id)) return;
         setStreamDropped(false);  // EventSource 自动重连补流后恢复输入能力。
-        dispatch(e, e.ts * 1000);
+        const eventMs = typeof e.ts === "number" && Number.isFinite(e.ts) ? e.ts * 1000 : Date.now();
+        dispatch(e, eventMs);
         // 活流结束时补完整结果；历史回放由 onDone 统一加载。
         if (e.type === "end") void applySimpleResult(id, { live: true });
       },
@@ -261,7 +277,8 @@ function App({ account, onLogout, publicShowcases, onLogin }: {
         executedToolCalls: detail?.executed_tool_calls,
         preserveEndedAt: Boolean(opts?.live),
       });
-      return detail?.research_input ? mergeResearchInput(merged, detail.research_input) : merged;
+      const withMeta = detail?.meta ? { ...merged, runMeta: detail.meta } : merged;
+      return detail?.research_input ? mergeResearchInput(withMeta, detail.research_input) : withMeta;
     });
     return true;
   }
@@ -331,29 +348,34 @@ function App({ account, onLogout, publicShowcases, onLogin }: {
       if (!simpleOk && detail) {
         if (!batchRef.current.isCurrent(batch, id)) return;
         setView((v) => {
+          const isInterrupted = meta?.status === "interrupted";
           const merged: RunView = {
             ...v,
             stage: "done",
+            runMeta: meta ?? v.runMeta,
             ...viewTimes(meta),
+            endedAtMs: v.endedAtMs ?? (meta?.finished_at ? meta.finished_at * 1000 : Date.now()),
             reportMd: v.reportMd ?? detail?.report_md,
-            banner: v.banner ?? (detail?.report_md
-              ? { kind: "unknown", text: "历史报告 · 本次运行没有可回放的过程记录" }
-              : { kind: "unknown", text: "该历史运行未生成报告。" }),
+            banner: isInterrupted
+              ? { kind: "interrupted", text: "后台研究进程意外中断，已保存的证据卡仍可查看。" }
+              : v.banner ?? (detail?.report_md
+                ? { kind: "unknown", text: "历史报告 · 本次运行没有可回放的过程记录" }
+                : { kind: "unknown", text: "该历史运行未生成报告。" }),
           };
           return detail?.research_input ? mergeResearchInput(merged, detail.research_input) : merged;
         });
       }
-      if (plan.kind === "result-only") {
+      if (plan.kind === "result-only" && meta?.status !== "interrupted") {
         setView((v) => missingProcessNotice(v, { reason: plan.reason }));
       }
     };
 
     if (plan.kind === "replay" && events) {
       // 保留这条运行的模式：第一条 research_status 到达之前也要用对主视图。
-      setView({ ...initialView(), replayOnly: replayMode==='paced' });
+      setView({ ...initialView(), replayOnly: replayMode==='paced', runMeta: meta ?? undefined });
       const { stop } = replay(events, (e, atMs) => {
         if (!batchRef.current.isCurrent(batch, id)) return;
-        dispatch(e, atMs);
+        dispatch(e, Number.isFinite(atMs) ? atMs : Date.now());
       }, {
         mode: replayMode,
         targetMs: 45000,
@@ -362,14 +384,14 @@ function App({ account, onLogout, publicShowcases, onLogin }: {
       });
       stopStreamRef.current = stop;
       if (meta?.status === "interrupted") {
-        setView((v) => ({ ...v, endedAtMs: (meta.finished_at ?? Date.now() / 1000) * 1000,
-          banner: { kind: "unknown", text: "研究中断，已提交结果保留。可从历史列表继续研究。" } }));
+        setView((v) => ({ ...v, runMeta: meta, endedAtMs: (meta.finished_at ?? Date.now() / 1000) * 1000,
+          banner: { kind: "interrupted", text: "后台研究进程意外中断，已保存的证据卡仍可查看。" } }));
       }
       return;
     }
 
     // 没有可回放事件：清空旧 run 的过程，按已有结果兜底打开（并说明没有过程记录）。
-    setView({ ...initialView(), replayOnly: replayMode==='paced' });
+    setView({ ...initialView(), replayOnly: replayMode==='paced', runMeta: meta ?? undefined });
     await mergeResult();
   }
 
@@ -469,6 +491,7 @@ function App({ account, onLogout, publicShowcases, onLogin }: {
     setBriefing(true);
     setBriefError(null);
     setBriefFailTrace(null);
+    startAttemptRef.current = null;
     queryRef.current = q;
     sourceRef.current = sourceSelection;
     try {
@@ -543,6 +566,7 @@ function App({ account, onLogout, publicShowcases, onLogin }: {
     setBriefError(null);
     setBriefFailTrace(null);
     setStartError(null);
+    startAttemptRef.current = null;
   }
 
   async function startSimpleResearch(confirmed: ResearchBrief) {
@@ -551,13 +575,25 @@ function App({ account, onLogout, publicShowcases, onLogin }: {
     try {
       // 执行契约不吃 trace；后端也会 strip，这里前端先剥掉避免多余载荷。
       const { trace: _trace, ...briefBody } = confirmed;
+      const signature = JSON.stringify({
+        query: queryRef.current,
+        source: sourceRef.current,
+        brief: briefBody,
+        traceFull,
+      });
+      const idempotencyKey = startAttemptRef.current?.signature === signature
+        ? startAttemptRef.current.key
+        : crypto.randomUUID();
+      startAttemptRef.current = { signature, key: idempotencyKey };
       const { run_id } = await postJSON<{ run_id: string }>("/api/research", {
+        idempotency_key: idempotencyKey,
         query: queryRef.current,
         mode: "simple",
         ...sourceRef.current,
         brief: briefBody,
         trace_full_llm_io: traceFull,
       });
+      startAttemptRef.current = null;
       connectToRun(run_id);
     } catch (e) {
       setStartError(e instanceof Error ? e.message : String(e));
@@ -605,6 +641,7 @@ function App({ account, onLogout, publicShowcases, onLogin }: {
     setBriefError(null);
     setBriefFailTrace(null);
     setStartError(null);
+    startAttemptRef.current = null;
   }
 
   /** 输入框提交：进入自主研究的澄清与路线确认。 */
@@ -625,6 +662,23 @@ function App({ account, onLogout, publicShowcases, onLogin }: {
       console.error("cancel 请求失败", e);
       setCancelling(false);
     }
+  }
+
+  async function handleRetryRun(targetId?: string) {
+    const id = targetId ?? runId;
+    if (!id) return;
+    const idempotencyKey = retryAttemptRef.current?.runId === id
+      ? retryAttemptRef.current.key
+      : crypto.randomUUID();
+    retryAttemptRef.current = { runId: id, key: idempotencyKey };
+    const { run_id: nextRunId } = await postJSON<{ run_id: string }>(
+      `/api/research/${id}/retry`,
+      { idempotency_key: idempotencyKey },
+      AbortSignal.timeout(20000),
+    );
+    retryAttemptRef.current = null;
+    setRunsVersion((v) => v + 1);
+    connectToRun(nextRunId);
   }
 
   // runId 只在 connectToRun 里置位，从不自动清空——run 结束后必须有个显式动作回到
@@ -652,6 +706,7 @@ function App({ account, onLogout, publicShowcases, onLogin }: {
     setBriefFailTrace(null);
     setStartError(null);
     setStreamDropped(false);
+    startAttemptRef.current = null;
   }
 
   /** 设置页里的“演示研究”：回到研究页，播放内置示例。 */
@@ -817,9 +872,9 @@ function App({ account, onLogout, publicShowcases, onLogin }: {
               showRecords={prefs.showRecords} readOnly={readOnly} readOnlyAction={readOnlyAction}
               status={<RunStatus key={runId ?? "none"} view={view} nowMs={nowMs}
                 onCancel={handleCancelRun} canCancel={running && runId !== null && isLive} cancelling={cancelling} />}
-              canSend={isLive && !streamDropped && !cancelling && view.endedAtMs === undefined && view.inputState === 'open'}
-              onSend={sendResearchMessage} onFollowupStarted={id=>{setRunsVersion(v=>v+1);connectToRun(id)}}
-              onOpenRun={(id,status)=>{if(status==='running')connectToRun(id);else void viewHistoricalRun(id,'instant')}}/>
+              canSend={isLive && !streamDropped && !cancelling && view.endedAtMs === undefined && view.simple?.phase !== 'queued' && view.inputState === 'open'}
+              onSend={sendResearchMessage} onRetry={handleRetryRun} onFollowupStarted={id=>{setRunsVersion(v=>v+1);connectToRun(id)}}
+              onOpenRun={(id,status)=>{if(isActiveRunStatus(status))connectToRun(id);else void viewHistoricalRun(id,'instant')}}/>
           </div>
         )}
       </main>

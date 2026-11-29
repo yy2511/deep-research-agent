@@ -27,7 +27,8 @@ export function RunStatus({ view, nowMs, onCancel, canCancel, cancelling = false
   if (view.startedAtMs === undefined && view.endedAtMs === undefined) return null;
   const outcome = runOutcome(view);
   const running = outcome.tone === "live";
-  const elapsed = view.startedAtMs !== undefined
+  const queued = view.endedAtMs === undefined && view.simple?.phase === "queued";
+  const elapsed = !queued && view.startedAtMs !== undefined
     ? durationText((view.endedAtMs ?? nowMs) - view.startedAtMs) : null;
 
   return (
@@ -44,14 +45,18 @@ export function RunStatus({ view, nowMs, onCancel, canCancel, cancelling = false
           type="button"
           className={`btn btn-sm${armed ? " btn-danger" : ""}`}
           disabled={!canCancel || cancelling}
-          title={cancelling ? "已请求停止，正在等待后台请求结束" : undefined}
+          title={cancelling ? "正在停止后台研究…" : queued ? "取消排队后将退回本次额度" : undefined}
           onClick={() => {
             if (armed) { setArmed(false); onCancel(); }
             else setArmed(true);
           }}
         >
           {!cancelling && !armed && <Icon name="stop" size={11} fill="currentColor" />}
-          {cancelling ? "停止中…" : armed ? "确认停止？" : "停止"}
+          {cancelling
+            ? (queued ? "取消中…" : "停止中…")
+            : armed
+              ? (queued ? "确认取消排队？" : "确认停止？")
+              : (queued ? "取消排队" : "停止")}
         </button>
       )}
     </div>
