@@ -56,3 +56,20 @@ it('摘要只有 usage 记录时仍可定位到真实请求详情',()=>{
  expect(modelRecordKey(v,'lead-8')).toBe('request:compact-request');
  expect(modelRecordKey(v,'missing')).toBeUndefined();
 });
+
+it('历史记录中网关同时镜像 reasoning_content 与 reasoning 时过程流只展示一次思考',()=>{
+ let v=initialView();
+ v=reduce(v,{type:'agent_reasoning',seq:1,msg_id:'run1::reasoning:reasoning_content:2',call_id:'lead-2',role:'lead',kind:'reasoning',part_seq:0,mode:'append',text:'**Understanding the question**'},10);
+ v=reduce(v,{type:'agent_reasoning',seq:2,msg_id:'run1::reasoning:reasoning:2',call_id:'lead-2',role:'lead',kind:'reasoning',part_seq:0,mode:'append',text:'**Understanding the question**'},11);
+ v=reduce(v,{type:'agent_reasoning',seq:3,msg_id:'run1::reasoning:reasoning_content:2',call_id:'lead-2',role:'lead',kind:'reasoning',part_seq:1,mode:'complete',complete:true},12);
+ v=reduce(v,{type:'agent_reasoning',seq:4,msg_id:'run1::reasoning:reasoning:2',call_id:'lead-2',role:'lead',kind:'reasoning',part_seq:1,mode:'complete',complete:true},13);
+ const rows=processRows(v);
+ expect(rows).toHaveLength(1);
+ expect(rows[0]).toMatchObject({kind:'message',key:'run1::reasoning:reasoning_content:2'});
+
+ // 若两个字段内容确实不同，不误删
+ let vDiff=initialView();
+ vDiff=reduce(vDiff,{type:'agent_reasoning',seq:1,msg_id:'run2::reasoning:reasoning_content:1',call_id:'lead-1',role:'lead',kind:'reasoning',part_seq:0,mode:'replace',text:'思考一',complete:true},10);
+ vDiff=reduce(vDiff,{type:'agent_reasoning',seq:2,msg_id:'run2::reasoning:reasoning:1',call_id:'lead-1',role:'lead',kind:'reasoning',part_seq:0,mode:'replace',text:'不同的思考二',complete:true},11);
+ expect(processRows(vDiff)).toHaveLength(2);
+});

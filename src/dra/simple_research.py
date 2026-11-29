@@ -4816,8 +4816,17 @@ def run_lead_loop(
 
             def _finish_reasoning(turn=None) -> None:
                 assistant = getattr(turn, "assistant_message", {}) or {}
+                rc_val = assistant.get("reasoning_content")
                 for field in ("reasoning_content", "reasoning"):
                     value = assistant.get(field)
+                    if (
+                        field == "reasoning"
+                        and field not in reasoning_messages
+                        and isinstance(rc_val, str)
+                        and rc_val
+                        and value == rc_val
+                    ):
+                        continue
                     if isinstance(value, str) and value and field not in reasoning_messages:
                         _on_reasoning(field, value)
                     if field in reasoning_messages:
@@ -5803,8 +5812,17 @@ def _wrapup_turn(
                 max_tokens=output_limit(config, "wrapup"),
                 max_retries=_CALL_MAX_RETRIES,
             )
+            assistant_msg = getattr(turn, "assistant_message", None) or {}
+            rc_thought = assistant_msg.get("reasoning_content")
             for field in ("reasoning_content", "reasoning"):
-                thought = (getattr(turn, "assistant_message", None) or {}).get(field)
+                thought = assistant_msg.get(field)
+                if (
+                    field == "reasoning"
+                    and isinstance(rc_thought, str)
+                    and rc_thought
+                    and thought == rc_thought
+                ):
+                    continue
                 if isinstance(thought, str) and thought:
                     message = _LeadMessage(store.run_id, 0, kind="reasoning", role=role,
                         label=message_label, scope=f"{scope}:wrapup:reasoning:{field}")
