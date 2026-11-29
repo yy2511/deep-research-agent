@@ -178,6 +178,7 @@ jobs:
           set -Eeuo pipefail
 
           container="dra-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          worker_container="dra-smoke-worker-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           db_container="dra-smoke-db-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           network="dra-smoke-net-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           data_dir="$(mktemp -d)"
@@ -187,9 +188,10 @@ jobs:
             status=$?
             if (( status != 0 )); then
               docker logs "$container" 2>/dev/null || true
+              docker logs "$worker_container" 2>/dev/null || true
               docker logs "$db_container" 2>/dev/null || true
             fi
-            docker rm --force "$container" "$db_container" >/dev/null 2>&1 || true
+            docker rm --force "$container" "$worker_container" "$db_container" >/dev/null 2>&1 || true
             docker network rm "$network" >/dev/null 2>&1 || true
             rm -rf -- "$data_dir"
             exit "$status"
@@ -225,6 +227,14 @@ jobs:
             --mount "type=bind,source=$data_dir,target=/data" \
             "$IMAGE" >/dev/null
 
+          docker run --detach --name "$worker_container" --network "$network" \
+            --env DRA_DATABASE_URL="$database_url" \
+            --env DRA_WORKER_CONCURRENCY=2 \
+            --env DRA_WORKER_SHUTDOWN_GRACE_S=120 \
+            --no-healthcheck \
+            --mount "type=bind,source=$data_dir,target=/data" \
+            "$IMAGE" python -m dra.worker >/dev/null
+
           health=""
           for _ in $(seq 1 45); do
             health="$(docker inspect --format '{{.State.Health.Status}}' "$container")"
@@ -240,9 +250,15 @@ jobs:
 
           docker exec --interactive "$container" python - <<'PY'
           import importlib.util
+          import json
           import urllib.request
 
-          assert urllib.request.urlopen("http://127.0.0.1:8765/healthz", timeout=3).status == 200
+          with urllib.request.urlopen("http://127.0.0.1:8765/healthz", timeout=3) as resp:
+              assert resp.status == 200
+              payload = json.loads(resp.read().decode("utf-8"))
+              assert payload["status"] == "ok", payload
+              assert payload["active_runs"] == 0, payload
+              assert payload["queued_runs"] == 0, payload
           assert urllib.request.urlopen("http://127.0.0.1:8765/", timeout=3).status == 200
 
           for package in ("fastapi", "uvicorn", "ddgs"):
@@ -251,7 +267,21 @@ jobs:
               assert importlib.util.find_spec(package) is None, package
           PY
 
+          listeners_ready=""
+          for _ in $(seq 1 30); do
+            test "$(docker inspect --format '{{.State.Status}}:{{.RestartCount}}:{{.State.OOMKilled}}' "$worker_container")" = "running:0:false"
+            events_listen="$(docker exec "$db_container" psql -U dra -d dra -tAc "SELECT count(*) FROM pg_stat_activity WHERE datname = 'dra' AND query = 'LISTEN dra_events'")"
+            tasks_listen="$(docker exec "$db_container" psql -U dra -d dra -tAc "SELECT count(*) FROM pg_stat_activity WHERE datname = 'dra' AND query = 'LISTEN dra_tasks'")"
+            if [[ "$events_listen" -ge 1 && "$tasks_listen" -ge 1 ]]; then
+              listeners_ready=yes
+              break
+            fi
+            sleep 1
+          done
+          test "$listeners_ready" = "yes"
+
           test "$(docker exec "$container" id -u)" = "999"
+          test "$(docker exec "$worker_container" id -u)" = "999"
           # Node, Playwright MCP and Chromium are runtime tools for the browser;
           # npm, uv, secrets and frontend sources stay out of the image.
           docker exec "$container" sh -c '
@@ -263,6 +293,9 @@ jobs:
             ! test -e /app/.env &&
             ! test -e /app/web/src
           '
+
+          docker stop --time 15 "$worker_container" >/dev/null
+          test "$(docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}:{{.State.OOMKilled}}' "$worker_container")" = "exited:0:false"
 
       - name: Point the convenience tag at the tested image
         if: github.ref == 'refs/heads/main'

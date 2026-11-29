@@ -16,7 +16,9 @@
 | **异步任务队列与进程解耦** | 单体进程内开线程的痛点（满员拒单、发版重启中断长任务） vs 拆分为“API 纯入队（`HTTP 202 Accepted`）+ 数据库任务表 + 独立 Worker 进程（单进程可配多并发工位 `DRA_WORKER_CONCURRENCY`）”；排队期撤单退额度与平台 `interrupted` 首次免费重跑的责任划分 | [task_queue.py](../../src/dra/api/services/task_queue.py)、[runs.py](../../src/dra/api/services/runs.py)、[service.py](../../src/dra/worker/service.py) |
 | **连接池、进程/线程与句柄 `fd`** | 连接池在 API 侧既不是进程也不是线程，而是内存队列数组（存放已握手的 TCP Socket 对象，供工作线程毫秒级借还）；但在 PostgreSQL 侧每条连接对应 1 个独立后台 OS 进程，因此 SSE 空闲等待时绝不能占用连接池。句柄 / 文件描述符（`fd`）是操作系统内核发给用户态程序代指底层文件或网络连接的整数号码牌 | [db.py](../../src/dra/db.py)、[event_hub.py](../../src/dra/api/services/event_hub.py) |
 | **数据库访问分层（ORM / 驱动）** | PostgreSQL 是真正的数据库服务；`psycopg` 是懂 PG 协议格式的跑腿驱动；`SQLAlchemy` 是 Python 侧的 ORM 翻译官（把 Python 操作翻译成 SQLite/PG 方言 SQL）兼连接池管家 | [db.py](../../src/dra/db.py)、[db_tables.py](../../src/dra/db_tables.py) |
-| **网络四层接力、TCP 与 SSE 续传** | HTTP（信件内容）→ TCP（切片编号、写端口号区分进程、ACK 超时重传、乱序重排；“连接”实质是收发双方内核内存表登记的握手状态）→ IP（跨城路由找服务器大楼）→ 物理网卡光纤；SSE 长连接通过 `id: <seq>` 与重连请求头 `Last-Event-ID` 实现断网或重启 API 后的无损续传 | [research.py](../../src/dra/api/routers/research.py)、[event_hub.py](../../src/dra/api/services/event_hub.py) |
+| **网络四层接力、TCP 与 SSE 续传** | HTTP（信件内容）→ TCP（切片编号、写端口号区分进程、ACK 超时重传、乱序重排；“连接”实质是收发双方内核内存表登记的握手状态）→ IP（跨城路由找服务器大楼）→ 物理网卡光纤；SSE 长连接通过 `id: <seq>` 与重连请求头 `Last-Event-ID`（或查询参数 `?after_seq=`）实现断网或重启 API 后的无损续传 | [research.py](../../src/dra/api/routers/research.py)、[event_hub.py](../../src/dra/api/services/event_hub.py)、[api.ts](../../web/src/api.ts) |
+| **HTTP 请求头与幂等防重（Idempotency）** | URL 参数相当于信封正面收件地址，HTTP Header（如 `Last-Event-ID`）相当于信封背面的投递控制批注；前端按“一次真实提交意图”生成 UUID `idempotency_key` 配合数据库唯一约束，同时保证**副作用只发生一次**（手抖连点或超时重发只建一单、只扣一次费）与**重复请求返回同一结果** | [task_queue.py](../../src/dra/api/services/task_queue.py)、[App.tsx](../../web/src/App.tsx) |
+| **Worker 活性检测铁三角（心跳 + 超时 + 租约）** | 独立后台心跳线程（每 10s 报平安，与耗时数分钟的模型/工具主线程并行不卡顿，避免长任务被误杀）+ 60s 失联巡检判 `interrupted`（仅真死机/断网才触发）+ 落盘前核对 `worker_id` 租约防假死复活脑裂 | [service.py](../../src/dra/worker/service.py)、[lease.py](../../src/dra/worker/lease.py) |
 
 ---
 
@@ -44,3 +46,14 @@
   4. **`/retry` 与责任区分计费**：Worker 失联超时标为 `interrupted` 后，新接口创建 `attempt_no + 1` 的新运行目录保留旧证据卡，且同一任务首次因平台 `interrupted` 重跑免扣用户额度。
 - **生产适用边界**：单/多实例 Web API + PostgreSQL `LISTEN/NOTIFY` 在中低规模（单库千级并发连接以内、同机或共享存储）延迟极低且免运维额外中间件；若未来水平扩展至无共享文件系统的多节点 API/Worker，可将通知与增量事件流升级至 Redis Streams / Kafka。
 - **验收状态**：费曼复述校准 + 底层原理深挖（连接池、脏读、TCP、ORM）通过。
+
+### 2026-11-29 · 阶段 3-4：前端排队、中断与重新执行界面及 SSE 断点续传
+
+- **PR 与版本**：[PR #91](https://github.com/yy2511/deep-research-agent/pull/91)（合并提交 `232bdc4`）
+- **核心代码**：[App.tsx](../../web/src/App.tsx)、[api.ts](../../web/src/api.ts)（`openStream` 按 `lastSeq` 自动附带 `?after_seq=` 续接）、[RunStatus.tsx](../../web/src/components/RunStatus.tsx)、[ConversationWorkspace.tsx](../../web/src/components/ConversationWorkspace.tsx)
+- **解决的问题与事故因果**：
+  1. **动作级 UUID `idempotency_key` 防连点/超时重发双跑**：前端每次发起新研究或点击重新执行时生成绑定本次意图的 UUID；网络超时重发复用同一 UUID（命中后端唯一约束原样返回同一 `run_id`），用户改词或新开一轮才换新 UUID。
+  2. **SSE 断流按 `after_seq` 增量续传**：客户端记录已消费的最大 `seq`，闪断重连时不清空已有时间线、不重拉全量历史，只补齐断连期间错过的增量事件。
+  3. **平台中断与普通报错解耦展示**：区分 `queued`（可无损撤单退额度）、`cancelling` 与 `interrupted`（保留已落盘证据卡并明确提示首次免费重新执行），支持切换回看同一轮次的多次历史 `attempts`。
+- **生产适用边界**：浏览器端流式重连采用指数退避上限与终态收敛帧兜底；跨标签页或多端打开同一研究均通过后端数据库权威状态与 `events.jsonl` 序号对齐。
+- **验收状态**：HTTP 请求头 vs URL 参数、幂等性双面含义及 Worker 独立心跳线程防误判机制答疑校准通过。
