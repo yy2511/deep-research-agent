@@ -1,6 +1,6 @@
 # 阶段 3：Worker 与进度推送
 
-- 状态：草稿（合并即接受）
+- 状态：已实施
 - 日期：2026-11-28
 - 作者：用户 / Antigravity
 - 关联：[#82](https://github.com/yy2511/deep-research-agent/issues/82)、[ADR 0002](../adr/0002-postgres-task-queue.md)、[ADR 0006](../adr/0006-sqlalchemy-alembic-sync.md)、[ADR 0009](../adr/0009-platform-roles-and-user-quotas.md)、[ADR 0010](../adr/0010-event-file-and-pg-notify.md)、[后端扩展总体方案](后端扩展总体方案.md) §3–§10、[阶段1-数据库与用户](阶段1-数据库与用户.md)、[阶段2-公开试用](阶段2-公开试用.md)
@@ -409,4 +409,5 @@ LIMIT 1;
 
 - `deploy/compose.production.yaml` 与本地 `compose.yaml` 新增同镜像 `worker` 服务（`command: ["python", "-m", "dra.worker"]`），不发布任何端口，显式禁用继承自 `Dockerfile` 的 8765 HTTP `healthcheck`，共享 `/data` 与 `database` 网络，默认 `DRA_WORKER_CONCURRENCY=2`、`DRA_WORKER_SHUTDOWN_GRACE_S=120`、`stop_grace_period: 125s`（覆盖 120s 排空 + 3s 清理及余量）。
 - `deploy/container_release.py` 在 release `.env` 中记录 `DRA_WORKER_CONCURRENCY` 与 `DRA_WORKER_SHUTDOWN_GRACE_S`；`verify` 与 `_start_release`（`activate` / `rollback`）同时校验 `web`（`healthy`）与 `worker`（`running`、`RestartCount` 未增长、`OOMKilled == false`），不达标时拒绝验证或自动回滚；`down --timeout` 对齐 `max(30, DRA_WORKER_SHUTDOWN_GRACE_S + 5)`（默认 `125s`）；`status` 输出 `services.web` 与 `services.worker` 状态摘要。
-- `.github/workflows/container-image.yml` 镜像冒烟步骤同时启动 `web` 与 `worker` 容器，核验 `/healthz` 队列字段、PostgreSQL `LISTEN dra_events` / `LISTEN dra_tasks` 实时连接、非 root `uid=999` 以及 `worker` 收到 `SIGTERM` 优雅退出码 `0`。线上服务器待本 PR 合并生成正式不可变镜像并经用户确认后执行受控切换。
+- `.github/workflows/container-image.yml` 镜像冒烟步骤同时启动 `web` 与 `worker` 容器，核验 `/healthz` 队列字段、PostgreSQL `LISTEN dra_events` / `LISTEN dra_tasks` 实时连接、非 root `uid=999` 以及 `worker` 收到 `SIGTERM` 优雅退出码 `0`。
+- 2026-11-29 经用户确认后在线上服务器 `kc-edge-01` 完成正式切换（镜像 `sha-92a2217bd608117ecf04d75638b38e19a2058baa@sha256:4bf9f467feb9743b70fa8f65575999d127a57d5840ac316b07aaa87e570978aa`，迁移 `0006 -> 0007`）：`web` 空载常驻 `131.3 MiB`、`worker` 空载常驻 `119.1 MiB`、`postgres:16` `41.8 MiB`，整机仍余 `607 MiB` 可用物理内存，与容量评估预期完全吻合。
