@@ -23,8 +23,15 @@
 - Web 服务需要 PostgreSQL（2026-11-06 起），并要求登录（#29）；研究、对话与资料库已按用户隔离（#31、#37）；模型、API 连接、技能、外部资料等全站设置只有管理员能改（#32）。旧研究与旧资料需先执行一次 `import-legacy`（服务停止时）才归到管理员。
 - 中断后的研究断点恢复尚未实现。取消、查看历史和继续追问有各自的现役路径。
 - 全新副本没有真实 provider 密钥或模型选择；界面与离线测试可以验证，真实研究需先配置自己的连接。
-- 本副本不含历史 `review_runs/` 或旧 Git 历史。线上于 2026-11-12 切换到 `8f3288013a323d6e4977ecc3e5cb1dd8847b4a9a`，使用同机 Docker PostgreSQL 和应用账号登录，部署合同见 [docs/deployment.md](docs/deployment.md)。线上运行代码、浏览器与私域资料库暂不启用。
+- 本副本不含历史 `review_runs/` 或旧 Git 历史。线上于 2026-11-29 切换到 `92a2217bd608117ecf04d75638b38e19a2058baa`（`web` + 独立无端口 `worker` 双容器、数据库迁移 `0007`），使用同机 Docker PostgreSQL 和应用账号登录，部署合同见 [docs/deployment.md](docs/deployment.md)。线上运行代码、浏览器与私域资料库暂不启用。
 - 不将离线测试通过推断为真实模型研究质量已通过。
+
+## 阶段 3：独立 Worker 队列与跨进程进度上线（2026-11-29，#84 / #86 / #88 / #90 / #92）
+
+- 已在服务器 `kc-edge-01` 用不可变镜像 `sha-92a2217bd608117ecf04d75638b38e19a2058baa` 和 digest `sha256:4bf9f467feb9743b70fa8f65575999d127a57d5840ac316b07aaa87e570978aa` 完成备份、stage、migrate、18766 金丝雀 verify 与正式 activate。数据库从 `0006` 迁移至 `0007`（38 条历史任务与尝试完整回填为 `succeeded`），切换前后数据库备份均通过 `pg_restore --list` 校验（TOC 条目 114 → 132），`status` 无 `pending`，`previous` 为 `4285d50be00edb2edfbdc72ac488a2e43f1ccc31`。
+- 线上由同一不可变镜像同时运行 `web`（仅绑定 `127.0.0.1:8765`）与 `worker`（`python -m dra.worker`，0 端口暴露，`DRA_WORKER_CONCURRENCY=2`，`DRA_WORKER_SHUTDOWN_GRACE_S=120`，`stop_grace_period: 125s`）。PostgreSQL 实测同时存在 `LISTEN dra_events=1`（`web` `EventHub`）与 `LISTEN dra_tasks=1`（`worker` 抢单与控制监听）。
+- 公网 HTTPS 实测 `/`、`/healthz`（`queued_runs: 0, active_runs: 0`）、`/api/showcases` 均返回 `200`，匿名访问 `/api/me`、`/api/runs` 返回 `401`，`/api/library` 返回 `503`；同机其余 4 个容器运行不受影响。
+- 上线后空载实测内存：`deep-research-agent-web-1` 约 `131.3 MiB`，`deep-research-agent-worker-1` 约 `119.1 MiB`，`postgres:16` 约 `41.8 MiB`，主机物理内存 `available` 为 `607 MiB`（另有 `1579 MiB` 空闲 Swap），双容器 `restart_count: 0`、`oom_killed: false`。此为切换与空载验收，未发起付费模型研究调用。
 
 ## 公开试用上线（2026-11-12，#57）
 

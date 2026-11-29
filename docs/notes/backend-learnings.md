@@ -19,6 +19,8 @@
 | **网络四层接力、TCP 与 SSE 续传** | HTTP（信件内容）→ TCP（切片编号、写端口号区分进程、ACK 超时重传、乱序重排；“连接”实质是收发双方内核内存表登记的握手状态）→ IP（跨城路由找服务器大楼）→ 物理网卡光纤；SSE 长连接通过 `id: <seq>` 与重连请求头 `Last-Event-ID`（或查询参数 `?after_seq=`）实现断网或重启 API 后的无损续传 | [research.py](../../src/dra/api/routers/research.py)、[event_hub.py](../../src/dra/api/services/event_hub.py)、[api.ts](../../web/src/api.ts) |
 | **HTTP 请求头与幂等防重（Idempotency）** | URL 参数相当于信封正面收件地址，HTTP Header（如 `Last-Event-ID`）相当于信封背面的投递控制批注；前端按“一次真实提交意图”生成 UUID `idempotency_key` 配合数据库唯一约束，同时保证**副作用只发生一次**（手抖连点或超时重发只建一单、只扣一次费）与**重复请求返回同一结果** | [task_queue.py](../../src/dra/api/services/task_queue.py)、[App.tsx](../../web/src/App.tsx) |
 | **Worker 活性检测铁三角（心跳 + 超时 + 租约）** | 独立后台心跳线程（每 10s 报平安，与耗时数分钟的模型/工具主线程并行不卡顿，避免长任务被误杀）+ 60s 失联巡检判 `interrupted`（仅真死机/断网才触发）+ 落盘前核对 `worker_id` 租约防假死复活脑裂 | [service.py](../../src/dra/worker/service.py)、[lease.py](../../src/dra/worker/lease.py) |
+| **反向代理、默认端口与自动 HTTPS（Caddy / Nginx）** | 浏览器见 `http://` 默认敲 `80`、见 `https://` 默认敲 `443`；Caddy 与 Nginx 同属站在服务器 `80/443` 大门口的反向代理总管（区别是 Caddy 内置向 Let's Encrypt 自动免费领证与 90 天到期前静默续签），负责拆 HTTPS 加密、按域名给同机多个网站分流，再转拨本机内线 `127.0.0.1:8765` 给 `uvicorn`，让后端容器不直接暴露在公网 | [Caddyfile.dra](../../deploy/Caddyfile.dra)、[compose.production.yaml](../../deploy/compose.production.yaml) |
+| **双容器同镜像、探针隔离与金丝雀受控发布** | 同一份不可变镜像（相同 Python 环境与代码）靠不同开机命令拆出 `web`（有内线端口）与 `worker`（0 端口封闭后厨，须禁用继承自 `Dockerfile` 的 8765 HTTP 查房探针）；上线先在隔离端口 `18766` 放「金丝雀」试跑双容器，正式切换失败时自动退回上一版，停机给足 `125s` 排空期防 `SIGKILL` 强杀 | [container_release.py](../../deploy/container_release.py)、[compose.production.yaml](../../deploy/compose.production.yaml) |
 
 ---
 
@@ -57,3 +59,14 @@
   3. **平台中断与普通报错解耦展示**：区分 `queued`（可无损撤单退额度）、`cancelling` 与 `interrupted`（保留已落盘证据卡并明确提示首次免费重新执行），支持切换回看同一轮次的多次历史 `attempts`。
 - **生产适用边界**：浏览器端流式重连采用指数退避上限与终态收敛帧兜底；跨标签页或多端打开同一研究均通过后端数据库权威状态与 `events.jsonl` 序号对齐。
 - **验收状态**：HTTP 请求头 vs URL 参数、幂等性双面含义及 Worker 独立心跳线程防误判机制答疑校准通过。
+
+### 2026-11-29 · 阶段 3-5：生产双容器编排、受控发布脚本与线上实测上线
+
+- **PR 与版本**：[PR #94](https://github.com/yy2511/deep-research-agent/pull/94)（合并提交 `92a2217bd608117ecf04d75638b38e19a2058baa`，线上部署摘要 `sha256:4bf9f467feb9743b70fa8f65575999d127a57d5840ac316b07aaa87e570978aa`）
+- **核心代码**：[compose.production.yaml](../../deploy/compose.production.yaml)、[container_release.py](../../deploy/container_release.py)、[Caddyfile.dra](../../deploy/Caddyfile.dra)、[container-image.yml](../../.github/workflows/container-image.yml)
+- **解决的问题与事故因果**：
+  1. **同镜像职责拆分与 `HEALTHCHECK` 误判防御**：`worker` 复用同一镜像但运行 `python -m dra.worker` 且不监听任何端口；若不显式设置 `healthcheck: disable: true`，会继承 `Dockerfile` 对 `8765` 端口的探针而被 Docker 误判为 `unhealthy` 阻断发布。
+  2. **停机排空时长对齐防 `SIGKILL` 拔电源**：`stop_grace_period: 125s` 与 `container_release.py` 的 `down --timeout 125` 对齐 Worker 的 `120s` 优雅排空期 + `3s` 清理余量，避免旧固定 `30s` 超时强杀收尾中的研究任务。
+  3. **金丝雀探路与原子自动回滚**：`verify` 先在 `127.0.0.1:18766` 隔离拉起双容器测 HTTP 与容器存活（不惊动 `8765` 线上用户）；`activate` 若发现 `worker` 秒退、重启增长或 OOM，当场拆掉新容器并自动恢复上一版。
+- **生产适用边界**：在 `1.9 GiB` 内存单机（`kc-edge-01`）实测 `web` 占 `131.3 MiB`、`worker` 占 `119.1 MiB`、`postgres:16` 占 `41.8 MiB`，整机仍余 `607 MiB` 可用内存；后续若研究并发量继续增长，可先调高机器内存或将 Worker 拆至独立计算节点并改为对象存储共享产物。
+- **验收状态**：Caddy / Nginx 反向代理、`80/443` 默认端口与 `127.0.0.1` 本机回环、Let's Encrypt 90 天自动 HTTPS 证书及金丝雀发布原理拆解通过，并完成线上受控切换实测。
